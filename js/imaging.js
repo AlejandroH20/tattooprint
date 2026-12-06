@@ -1,7 +1,7 @@
 // Procesado de imagen, división en hojas y composición de cada hoja.
 import { PRINTER } from './printer.js';
 
-export const FOOTER_DOTS = 48; // franja inferior de 6 mm para etiqueta, mapa y regla
+export const FOOTER_DOTS = 32; // franja inferior de 4 mm con el código de hoja y el mapa
 const MM = PRINTER.dotsPerMm;
 
 export const DEFAULT_ADJUST = {
@@ -330,7 +330,7 @@ export function autoTrim(src, limit = 245, pad = 4) {
  * Calcula la cuadrícula de hojas para un diseño de dots.w × dots.h puntos.
  */
 export function computeTiles(dots, tiling) {
-  const footer = tiling.marks ? FOOTER_DOTS : 0;
+  const footer = (tiling.label ?? true) ? FOOTER_DOTS : 0;
   const pw = PRINTER.widthDots, ph = PRINTER.sheetHeightDots - footer;
   const o = tiling.join === 'solape' ? Math.round(tiling.overlapMm * MM) : 0;
   const grid = (tw, th, landscape) => {
@@ -558,37 +558,18 @@ function renderFooter(grid, tile, info) {
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
   ctx.fillStyle = '#000'; ctx.strokeStyle = '#000';
   ctx.textBaseline = 'middle';
-  ctx.font = 'bold 34px sans-serif';
+  ctx.font = 'bold 26px sans-serif';
   ctx.fillText(tile.label, 8, H / 2 + 2);
   const lw = ctx.measureText(tile.label).width;
   // mapa de montaje
-  const cell = Math.max(4, Math.min(14, Math.floor((H - 8) / grid.ny), Math.floor(160 / grid.nx)));
-  const mx = 20 + lw, my = (H - cell * grid.ny) / 2;
+  const cell = Math.max(3, Math.min(12, Math.floor((H - 6) / grid.ny), Math.floor(140 / grid.nx)));
+  const mx = 16 + lw, my = (H - cell * grid.ny) / 2;
   ctx.lineWidth = 1.5;
   for (let j = 0; j < grid.ny; j++) for (let i = 0; i < grid.nx; i++) {
     const x = mx + i * cell, y = my + j * cell;
     if (i === tile.i && j === tile.j) ctx.fillRect(x, y, cell, cell);
     else ctx.strokeRect(x + 0.75, y + 0.75, cell - 1.5, cell - 1.5);
   }
-  // texto
-  ctx.font = '22px sans-serif';
-  const tx = mx + grid.nx * cell + 14;
-  const txt = [info.client, `${fmt(info.widthMm / 10)}×${fmt(info.heightMm / 10)} cm`,
-    grid.overlap ? `solape ${fmt(grid.overlap / MM / 10)} cm` : 'borde con borde', grid.landscape ? 'hoja girada' : '', info.layer === 'lineas' ? 'solo líneas' : info.layer === 'sombras' ? 'solo sombras' : '']
-    .filter(Boolean).join(' · ');
-  ctx.fillText(txt, tx, H / 2 + 1, W - tx - 440);
-  // regla de 5 cm
-  const rx = W - 8 - 5 * 10 * MM, ry = H - 6;
-  ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx + 400, ry); ctx.stroke();
-  for (let k = 0; k <= 50; k++) {
-    const x = rx + k * MM;
-    const len = k % 10 === 0 ? 22 : k % 5 === 0 ? 14 : 7;
-    ctx.lineWidth = k % 10 === 0 ? 2 : 1;
-    ctx.beginPath(); ctx.moveTo(x, ry); ctx.lineTo(x, ry - len); ctx.stroke();
-  }
-  ctx.font = '16px sans-serif';
-  ctx.fillText('5 cm', rx - 46, H / 2);
   const { data } = ctx.getImageData(0, 0, W, H);
   const bits = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) bits[i] = data[i * 4] < 140 ? 1 : 0;
@@ -604,7 +585,7 @@ const fmt = (v) => (Math.round(v * 10) / 10).toString().replace('.', ',');
 export function composeSheet(d, grid, tile, info) {
   let bits = renderTileBits(d, grid, tile);
   const empty = !hasInk(bits);
-  if (grid.tiles.length > 1 && grid.footer) addMarks(bits, grid, tile, d);
+  if (grid.tiles.length > 1 && d.tiling.marks) addMarks(bits, grid, tile, d);
   if (d.tiling.axisV || d.tiling.axisH) addAxes(bits, grid, tile, d.tiling);
   let w = tile.w, h = tile.h;
   if (grid.landscape) { bits = rotateCW(bits, w, h); [w, h] = [h, w]; }

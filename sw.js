@@ -1,5 +1,5 @@
 // Funciona sin internet: guarda todos los archivos de la app la primera vez.
-const CACHE = 'tattooprint-v1.2.0';
+const CACHE = 'tattooprint-v1.2.1';
 const FILES = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest', 'AVISOS.txt',
   'js/app.js', 'js/printer.js', 'js/imaging.js', 'js/zlib.js', 'js/pdfexport.js', 'js/db.js',

@@ -7,7 +7,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -454,6 +454,7 @@ function syncSheetControls() {
   $('#ovRow').hidden = t.join !== 'solape';
   setSlider('#ovMm', t.overlapMm, (v) => `${cm(v)} cm`);
   $('#marks').checked = t.marks;
+  $('#labelSw').checked = t.label ?? true;
   $('#markEdit').checked = !!state.markEdit;
   $('#axisV').checked = !!t.axisV; $('#axisH').checked = !!t.axisH;
   $$('#view-sheets .layer-seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === (d.adjust.layer || 'completa')));
@@ -573,6 +574,7 @@ $$('#joinSeg button').forEach((b) => b.addEventListener('click', () => { state.d
 $$('#orientSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.orientation = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
 $('#ovMm').addEventListener('input', (e) => { state.design.tiling.overlapMm = +e.target.value; e.target.parentElement.querySelector('output').textContent = `${cm(+e.target.value)} cm`; updateSheets(); });
 $('#marks').addEventListener('change', (e) => { state.design.tiling.marks = e.target.checked; updateSheets(true); });
+$('#labelSw').addEventListener('change', (e) => { state.design.tiling.label = e.target.checked; updateSheets(true); });
 $('#markEdit').addEventListener('change', (e) => { state.markEdit = e.target.checked; updateSheets(); if (state.markEdit) toast('Arrastra las marcas azules con el dedo.'); });
 $('#markAuto').addEventListener('click', () => { state.design.tiling.markPos = {}; updateSheets(); toast('Marcas colocadas de nuevo de forma automática.'); });
 $('#axisV').addEventListener('change', (e) => { state.design.tiling.axisV = e.target.checked; updateSheets(); });
