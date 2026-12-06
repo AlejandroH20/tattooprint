@@ -2,12 +2,12 @@ import { A49Printer, buildJob, PRINTER } from './printer.js';
 import {
   newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
   computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
-  DEFAULT_ADJUST, cryptoId, overlapMarks,
+  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand,
 } from './imaging.js';
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -102,8 +102,9 @@ function safeName(s) {
 
 // ---------------------------------------------------------------- visor con zoom
 class Viewer {
-  constructor(el, { onTap } = {}) {
+  constructor(el, { onTap, onDragStart, onDragMove, onDragEnd } = {}) {
     this.el = el; this.canvas = $('canvas', el); this.onTap = onTap;
+    this.onDragStart = onDragStart; this.onDragMove = onDragMove; this.onDragEnd = onDragEnd; this.dragging = false;
     this.s = 1; this.tx = 0; this.ty = 0; this.pointers = new Map();
     el.addEventListener('pointerdown', (e) => this.down(e));
     el.addEventListener('pointermove', (e) => this.move(e));
@@ -142,12 +143,19 @@ class Viewer {
     this.el.setPointerCapture(e.pointerId);
     const p = this.local(e);
     this.pointers.set(e.pointerId, p);
-    if (this.pointers.size === 1) { this.start = { ...p, t: Date.now() }; this.moved = 0; }
-    else this.start = null;
+    if (this.pointers.size === 1) {
+      this.start = { ...p, t: Date.now() }; this.moved = 0;
+      this.dragging = !!(this.onDragStart && this.onDragStart((p.x - this.tx) / this.s, (p.y - this.ty) / this.s, this.s));
+    } else { this.start = null; if (this.dragging) { this.dragging = false; this.onDragEnd && this.onDragEnd(); } }
   }
   move(e) {
     if (!this.pointers.has(e.pointerId)) return;
     const p = this.local(e), prev = this.pointers.get(e.pointerId);
+    if (this.dragging && this.pointers.size === 1) {
+      this.pointers.set(e.pointerId, p);
+      this.onDragMove && this.onDragMove((p.x - this.tx) / this.s, (p.y - this.ty) / this.s);
+      return;
+    }
     if (this.pointers.size === 1) {
       this.tx += p.x - prev.x; this.ty += p.y - prev.y; this.moved += Math.abs(p.x - prev.x) + Math.abs(p.y - prev.y);
       this.pointers.set(e.pointerId, p); this.apply();
@@ -162,6 +170,11 @@ class Viewer {
     }
   }
   up(e, cancel) {
+    if (this.dragging) {
+      this.dragging = false; this.pointers.delete(e.pointerId);
+      this.onDragEnd && this.onDragEnd();
+      return;
+    }
     const wasSingle = this.pointers.size === 1 && this.start;
     this.pointers.delete(e.pointerId);
     if (!cancel && wasSingle && this.moved < 10 && Date.now() - this.start.t < 500 && this.onTap) {
@@ -406,7 +419,31 @@ $('#toSheets').addEventListener('click', () => show('sheets'));
 $('#editorBack').addEventListener('click', () => { state.editingMultiItem = null; show('multi'); });
 
 // ---------------------------------------------------------------- hojas
-const sheetsViewer = new Viewer($('#sheetsViewer'), { onTap: (x, y) => tapSheet(x, y) });
+let dragMark = null, dragRaf = 0;
+const sheetsViewer = new Viewer($('#sheetsViewer'), {
+  onTap: (x, y) => { if (!state.markEdit) tapSheet(x, y); },
+  onDragStart: (x, y, vs) => {
+    if (!state.markEdit || !sheetLayout || !sheetLayout.marks) return false;
+    const { s, ox, oy } = sheetLayout;
+    const hit = Math.max(24 / vs, 14 * s * 2);
+    let best = null, bd = Infinity;
+    for (const m of sheetLayout.marks) {
+      const dd = Math.hypot(ox + m.x * s - x, oy + m.y * s - y);
+      if (dd < bd) { bd = dd; best = m; }
+    }
+    if (!best || bd > hit) return false;
+    dragMark = best; return true;
+  },
+  onDragMove: (x, y) => {
+    if (!dragMark) return;
+    const { s, ox, oy } = sheetLayout;
+    const p = clampToBand({ x: (x - ox) / s, y: (y - oy) / s }, dragMark.band);
+    const t = state.design.tiling;
+    t.markPos = { ...(t.markPos || {}), [dragMark.key]: p };
+    if (!dragRaf) dragRaf = requestAnimationFrame(() => { dragRaf = 0; updateSheets(); });
+  },
+  onDragEnd: () => { dragMark = null; updateSheets(); },
+});
 let sheetLayout = null;
 
 function syncSheetControls() {
@@ -417,6 +454,7 @@ function syncSheetControls() {
   $('#ovRow').hidden = t.join !== 'solape';
   setSlider('#ovMm', t.overlapMm, (v) => `${cm(v)} cm`);
   $('#marks').checked = t.marks;
+  $('#markEdit').checked = !!state.markEdit;
   $('#axisV').checked = !!t.axisV; $('#axisH').checked = !!t.axisH;
   $$('#view-sheets .layer-seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === (d.adjust.layer || 'completa')));
   setSlider('#density', state.density, densityLabel);
@@ -487,16 +525,27 @@ function updateSheets(refit = false) {
     ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle';
     ctx.fillText(label, x + 3 + fs * 0.25, y + 3 + fs * 0.67);
   }
-  if (d.tiling.marks && grid.overlap && grid.tiles.length > 1) {
-    ctx.strokeStyle = '#1f6fb2'; ctx.lineWidth = 2;
-    const r = Math.max(5, 14 * s);
-    for (const m of overlapMarks(d, grid)) {
+  let markList = [];
+  const canMove = d.tiling.marks && grid.overlap && grid.tiles.length > 1;
+  $('#markEditRow').hidden = !canMove;
+  if (!canMove) state.markEdit = false;
+  if (canMove) {
+    markList = overlapMarks(d, grid);
+    if (state.markEdit) {
+      ctx.fillStyle = 'rgba(31,111,178,0.12)';
+      for (const m of markList) ctx.fillRect(ox + m.band.x * s, oy + m.band.y * s, m.band.w * s, m.band.h * s);
+    }
+    ctx.lineWidth = state.markEdit ? 2.5 : 2;
+    const r = Math.max(14 * s, (state.markEdit ? 11 : 6) / Math.min(1, sheetsViewer.s || 1));
+    for (const m of markList) {
+      ctx.strokeStyle = m.manual ? '#7b3fb5' : '#1f6fb2';
       const x = ox + m.x * s, y = oy + m.y * s;
+      if (state.markEdit) { ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.beginPath(); ctx.arc(x, y, r * 1.3, 0, Math.PI * 2); ctx.fill(); }
       ctx.beginPath(); ctx.moveTo(x - r, y); ctx.lineTo(x + r, y); ctx.moveTo(x, y - r); ctx.lineTo(x, y + r); ctx.stroke();
       ctx.beginPath(); ctx.arc(x, y, r * 0.57, 0, Math.PI * 2); ctx.stroke();
     }
   }
-  sheetLayout = { grid, s, ox, oy, empty };
+  sheetLayout = { grid, s, ox, oy, empty, marks: markList };
   sheetsViewer.set(c, !refit);
   const n = grid.tiles.length, ne = empty.size;
   const used = settings.skipEmpty ? n - ne : n;
@@ -524,6 +573,8 @@ $$('#joinSeg button').forEach((b) => b.addEventListener('click', () => { state.d
 $$('#orientSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.orientation = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
 $('#ovMm').addEventListener('input', (e) => { state.design.tiling.overlapMm = +e.target.value; e.target.parentElement.querySelector('output').textContent = `${cm(+e.target.value)} cm`; updateSheets(); });
 $('#marks').addEventListener('change', (e) => { state.design.tiling.marks = e.target.checked; updateSheets(true); });
+$('#markEdit').addEventListener('change', (e) => { state.markEdit = e.target.checked; updateSheets(); if (state.markEdit) toast('Arrastra las marcas azules con el dedo.'); });
+$('#markAuto').addEventListener('click', () => { state.design.tiling.markPos = {}; updateSheets(); toast('Marcas colocadas de nuevo de forma automática.'); });
 $('#axisV').addEventListener('change', (e) => { state.design.tiling.axisV = e.target.checked; updateSheets(); });
 $('#axisH').addEventListener('change', (e) => { state.design.tiling.axisH = e.target.checked; updateSheets(); });
 $$('.nudge [data-nx], .nudge [data-ny]').forEach((b) => b.addEventListener('click', () => {
@@ -972,4 +1023,4 @@ show('home');
 setChip();
 
 // para pruebas
-window.__tp = { state, settings, printer, computeTiles, designDots, orientedSize };
+window.__tp = { state, settings, printer, computeTiles, designDots, orientedSize, get sheetLayout() { return sheetLayout; }, sheetsViewer };

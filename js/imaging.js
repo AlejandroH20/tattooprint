@@ -438,8 +438,8 @@ export function overlapMarks(d, grid) {
   const sc = 0.25; // 2 píxeles por mm
   for (const t of grid.tiles) {
     const edges = [];
-    if (t.i < grid.nx - 1) edges.push({ axis: 'v', x: t.x + t.w - o, y: Math.max(t.y, 0), w: o, h: Math.min(t.y + t.h, D.h) - Math.max(t.y, 0) });
-    if (t.j < grid.ny - 1) edges.push({ axis: 'h', x: Math.max(t.x, 0), y: t.y + t.h - o, w: Math.min(t.x + t.w, D.w) - Math.max(t.x, 0), h: o });
+    if (t.i < grid.nx - 1) edges.push({ key: `v${t.i}-${t.j}`, axis: 'v', x: t.x + t.w - o, y: Math.max(t.y, 0), w: o, h: Math.min(t.y + t.h, D.h) - Math.max(t.y, 0) });
+    if (t.j < grid.ny - 1) edges.push({ key: `h${t.i}-${t.j}`, axis: 'h', x: Math.max(t.x, 0), y: t.y + t.h - o, w: Math.min(t.x + t.w, D.w) - Math.max(t.x, 0), h: o });
     for (const e of edges) {
       if (e.w <= 0 || e.h <= 0) continue;
       const c = renderRegion(d, D, e.x, e.y, e.w, e.h, sc);
@@ -456,7 +456,17 @@ export function overlapMarks(d, grid) {
       const along = e.axis === 'v' ? H : W, across = e.axis === 'v' ? W : H;
       const vMin = Math.min(R, Math.floor(across / 2)), vMax = Math.max(vMin, across - 1 - R);
       const margin = Math.min(Math.round(along * 0.08), 40);
+      const manual = (d.tiling.markPos || {});
+      let k = 0;
       for (const [a, b, target] of [[margin, along / 2, along * 0.25], [along / 2, along - margin, along * 0.75]]) {
+        const key = `${e.key}:${k++}`;
+        const band = { x: e.x, y: e.y, w: e.w, h: e.h };
+        if (manual[key]) {
+          const p = clampToBand(manual[key], band);
+          const ix = Math.round((p.x - e.x) * sc), iy = Math.round((p.y - e.y) * sc);
+          marks.push({ key, x: p.x, y: p.y, ink: box(ix, iy) > 0, band, manual: true });
+          continue;
+        }
         let best = null;
         for (let u = Math.ceil(a); u < b; u++) {
           for (let v = vMin; v <= vMax; v++) {
@@ -465,11 +475,20 @@ export function overlapMarks(d, grid) {
             if (!best || cost < best.cost) best = { cost, cx, cy, ink: box(cx, cy) };
           }
         }
-        if (best) marks.push({ x: Math.round(e.x + (best.cx + 0.5) / sc), y: Math.round(e.y + (best.cy + 0.5) / sc), ink: best.ink > 0 });
+        if (best) marks.push({ key, x: Math.round(e.x + (best.cx + 0.5) / sc), y: Math.round(e.y + (best.cy + 0.5) / sc), ink: best.ink > 0, band });
       }
     }
   }
   return (grid._marks = marks);
+}
+
+/** Mantiene una marca dentro de su franja de solape (para que salga en las dos hojas). */
+export function clampToBand(p, band) {
+  const m = Math.min(MARK_ARM + 2, Math.floor(Math.min(band.w, band.h) / 2));
+  return {
+    x: Math.round(Math.max(band.x + m, Math.min(band.x + band.w - m, p.x))),
+    y: Math.round(Math.max(band.y + m, Math.min(band.y + band.h - m, p.y))),
+  };
 }
 
 function addMarks(bits, grid, tile, d) {
