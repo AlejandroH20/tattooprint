@@ -215,7 +215,23 @@ export class A49Printer extends EventTarget {
   _onData(view, tag = '') {
     const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
     this._log('<-', `${tag} ${hex(bytes)}`);
+    if (tag === 'ff03') {
+      // canal de control (A49): 01 01 = lista, 01 02 = espera, 02 xx xx = tamaño de envío
+      if (bytes[0] === 0x01 && bytes.length >= 2) this.paused = bytes[1] === 0x02;
+      if (bytes[0] === 0x02 && bytes.length >= 3) {
+        const max = bytes[1] | (bytes[2] << 8);
+        if (max >= 20) { this.maxChunk = max; this._log('--', `envío máximo ${max} bytes`); }
+      }
+      return;
+    }
     for (const b of bytes) this.rx.push(b);
+  }
+
+  async _waitResume() {
+    if (!this.paused) return;
+    const t0 = Date.now();
+    while (this.paused && Date.now() - t0 < 5000) await sleep(20);
+    if (this.paused) { this._log('!!', 'sigue en espera; continúo'); this.paused = false; }
   }
 
   /** Espera hasta que `done(buffer)` sea cierto o pase el tiempo. Devuelve el buffer. */
@@ -234,7 +250,8 @@ export class A49Printer extends EventTarget {
     if (data.length <= 32) this._log('->', hex(data)); else this._log('->', `${hex(data.subarray(0, 10))} … (${data.length} bytes)`);
     let off = 0;
     while (off < data.length) {
-      const part = data.subarray(off, Math.min(off + this.chunk, data.length));
+      await this._waitResume();
+      const part = data.subarray(off, Math.min(off + Math.min(this.chunk, this.maxChunk || 512), data.length));
       try {
         if (useNoResp) await c.writeValueWithoutResponse(part);
         else await c.writeValueWithResponse(part);
