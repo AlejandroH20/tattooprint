@@ -1,0 +1,16 @@
+TattooPrint
+===========
+
+Este programa incluye o se basa en trabajo de terceros:
+
+1) TiMini Print — https://github.com/dejniel/timini-print
+   Copyright (c) Dejniel y colaboradores.
+   Licencia Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+   TattooPrint reimplementa en JavaScript las órdenes de impresión de la familia
+   «Luck normal A4 / Lujiang» (modelos E49, A49, APA49) descritas en ese proyecto.
+   Cambios: código nuevo en JavaScript; mismo formato de órdenes.
+
+2) PDF.js — https://mozilla.github.io/pdf.js/
+   Copyright (c) Mozilla Foundation.
+   Licencia Apache 2.0. Se incluye sin modificar en la carpeta vendor/
+   (ver vendor/pdfjs-LICENSE).

@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16130f">
+<title>TattooPrint</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-mark">TP</span><span class="brand-name">TattooPrint</span></div>
+  <button id="printerChip" class="chip off" type="button"><span class="dot"></span><span class="chip-text">Sin impresora</span></button>
+</header>
+
+<div id="noBluetooth" class="banner" hidden>Este navegador no puede usar Bluetooth. Abre TattooPrint con <b>Chrome en Android</b>. Mientras tanto puedes exportar las hojas en PDF.</div>
+
+<main>
+  <!-- INICIO -->
+  <section id="view-home" class="view">
+    <div class="home-actions">
+      <label class="big-btn primary">
+        <input id="fileNew" type="file" accept="image/*,application/pdf" hidden>
+        <span class="big-icon">＋</span><span>Nuevo diseño</span><small>JPG, PNG o PDF</small>
+      </label>
+      <button id="btnNewMulti" class="big-btn" type="button">
+        <span class="big-icon">▦</span><span>Varios en una hoja</span><small>Aprovecha el papel</small>
+      </button>
+    </div>
+    <div class="search-row">
+      <input id="search" type="search" placeholder="Buscar cliente, zona o diseño" autocomplete="off">
+    </div>
+    <div id="historyList" class="history"></div>
+    <p id="historyEmpty" class="empty-note" hidden>Aún no hay diseños guardados. Se guardan al imprimir o con el botón «Guardar».</p>
+  </section>
+
+  <!-- EDITOR -->
+  <section id="view-editor" class="view" hidden>
+    <div class="viewer" id="editorViewer"><canvas></canvas>
+      <div class="viewer-tools">
+        <button type="button" data-zoom="in" aria-label="Acercar">＋</button>
+        <button type="button" data-zoom="out" aria-label="Alejar">−</button>
+        <button type="button" data-zoom="fit" aria-label="Ajustar a pantalla">⤢</button>
+      </div>
+      <div class="viewer-badge" id="editorBadge"></div>
+    </div>
+    <div class="toolbar">
+      <button type="button" id="rotL" title="Girar 90° a la izquierda">⟲ 90°</button>
+      <button type="button" id="rotR" title="Girar 90° a la derecha">⟳ 90°</button>
+      <button type="button" id="mirH" class="toggle" title="Espejo horizontal">⇋ Espejo</button>
+      <button type="button" id="mirV" class="toggle" title="Espejo vertical">⇅</button>
+      <button type="button" id="showOrig" class="toggle" title="Ver la imagen original">Original</button>
+    </div>
+    <div class="card">
+      <h3>Tamaño final</h3>
+      <div class="size-row">
+        <label>Ancho<span class="unit-input"><input id="wCm" type="number" inputmode="decimal" step="0.1" min="1"><em>cm</em></span></label>
+        <button type="button" id="lock" class="lock on" aria-label="Mantener proporción">🔗</button>
+        <label>Alto<span class="unit-input"><input id="hCm" type="number" inputmode="decimal" step="0.1" min="1"><em>cm</em></span></label>
+      </div>
+      <p class="hint" id="sizeHint"></p>
+    </div>
+    <div class="card">
+      <h3>Imagen</h3>
+      <div class="seg" id="modeSeg">
+        <button type="button" data-v="umbral">Línea</button>
+        <button type="button" data-v="contorno">Contorno</button>
+        <button type="button" data-v="tramado">Sombras</button>
+      </div>
+      <div class="sliders">
+        <label class="sl" data-modes="umbral tramado">Umbral <input id="aThr" type="range" min="20" max="240"><output></output></label>
+        <label class="sl" data-modes="contorno">Sensibilidad <input id="aSens" type="range" min="1" max="100"><output></output></label>
+        <label class="sl" data-modes="contorno">Grosor de línea <input id="aLine" type="range" min="1" max="8"><output></output></label>
+        <label class="sl">Brillo <input id="aBri" type="range" min="-100" max="100"><output></output></label>
+        <label class="sl">Contraste <input id="aCon" type="range" min="-100" max="100"><output></output></label>
+      </div>
+      <div class="row-between">
+        <label class="switch"><input id="aInv" type="checkbox"><span></span>Invertir colores</label>
+        <button type="button" id="aReset" class="link">Restablecer</button>
+      </div>
+    </div>
+    <div class="bottom-actions">
+      <button type="button" id="editorBack" class="secondary" hidden>Volver a la hoja</button>
+      <button type="button" id="toSheets" class="primary">Ver hojas →</button>
+    </div>
+  </section>
+
+  <!-- HOJAS -->
+  <section id="view-sheets" class="view" hidden>
+    <div class="viewer tall" id="sheetsViewer"><canvas></canvas>
+      <div class="viewer-tools">
+        <button type="button" data-zoom="in" aria-label="Acercar">＋</button>
+        <button type="button" data-zoom="out" aria-label="Alejar">−</button>
+        <button type="button" data-zoom="fit" aria-label="Ajustar a pantalla">⤢</button>
+      </div>
+    </div>
+    <p class="summary" id="sheetsSummary"></p>
+    <div class="card">
+      <h3>Unión de las hojas</h3>
+      <div class="seg" id="joinSeg">
+        <button type="button" data-v="solape">Con solape</button>
+        <button type="button" data-v="borde">Borde con borde</button>
+      </div>
+      <label class="sl" id="ovRow">Solape <input id="ovMm" type="range" min="5" max="30" step="1"><output></output></label>
+      <h4>Orientación de las hojas</h4>
+      <div class="seg" id="orientSeg">
+        <button type="button" data-v="auto">Automática</button>
+        <button type="button" data-v="vertical">Vertical</button>
+        <button type="button" data-v="horizontal">Horizontal</button>
+      </div>
+      <div class="row-between">
+        <label class="switch"><input id="marks" type="checkbox"><span></span>Marcas, código y regla</label>
+      </div>
+      <h4>Mover los cortes</h4>
+      <div class="nudge">
+        <button type="button" data-nx="-5">←</button><button type="button" data-ny="-5">↑</button>
+        <button type="button" data-ny="5">↓</button><button type="button" data-nx="5">→</button>
+        <button type="button" data-center class="link">Centrar</button>
+      </div>
+      <p class="hint">Toca una hoja en la vista para seleccionarla y reimprimir solo esa.</p>
+    </div>
+    <div class="card">
+      <h3>Impresión</h3>
+      <label class="sl">Oscuridad <input id="density" type="range" min="0" max="5" step="1"><output></output></label>
+      <div class="btn-col">
+        <button type="button" id="printAll" class="primary">Imprimir todas</button>
+        <button type="button" id="printSel" class="secondary" disabled>Imprimir seleccionadas</button>
+        <div class="btn-row">
+          <button type="button" id="exportPdf" class="secondary">Exportar PDF</button>
+          <button type="button" id="saveDesign" class="secondary">Guardar</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VARIOS EN UNA HOJA -->
+  <section id="view-multi" class="view" hidden>
+    <div class="viewer tall" id="multiViewer"><canvas></canvas>
+      <div class="viewer-tools">
+        <button type="button" data-zoom="in" aria-label="Acercar">＋</button>
+        <button type="button" data-zoom="out" aria-label="Alejar">−</button>
+        <button type="button" data-zoom="fit" aria-label="Ajustar a pantalla">⤢</button>
+      </div>
+      <div class="viewer-badge" id="multiBadge"></div>
+    </div>
+    <div class="pager" id="multiPager" hidden>
+      <button type="button" id="mPrev">‹</button><span id="mPage"></span><button type="button" id="mNext">›</button>
+    </div>
+    <div class="card">
+      <h3>Diseños de la hoja</h3>
+      <div id="multiList" class="multi-list"></div>
+      <label class="add-btn"><input id="fileMulti" type="file" accept="image/*,application/pdf" multiple hidden>＋ Añadir diseño</label>
+    </div>
+    <div class="card">
+      <h3>Impresión</h3>
+      <label class="sl">Oscuridad <input id="mDensity" type="range" min="0" max="5" step="1"><output></output></label>
+      <div class="btn-col">
+        <button type="button" id="mPrint" class="primary">Imprimir</button>
+        <div class="btn-row">
+          <button type="button" id="mPdf" class="secondary">Exportar PDF</button>
+          <button type="button" id="mSave" class="secondary">Guardar</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- AJUSTES -->
+  <section id="view-settings" class="view" hidden>
+    <div class="card">
+      <h3>Impresora</h3>
+      <p id="printerState" class="state-line"></p>
+      <div class="btn-col">
+        <button type="button" id="btnFind" class="primary">Buscar impresora</button>
+        <button type="button" id="btnFindAll" class="secondary">Buscar mostrando todos los dispositivos</button>
+        <button type="button" id="btnDisconnect" class="secondary">Desconectar</button>
+        <div class="btn-row">
+          <button type="button" id="btnFeed" class="secondary">Avanzar papel</button>
+          <button type="button" id="btnTest" class="secondary">Hoja de prueba</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Impresión</h3>
+      <label class="sl">Oscuridad por defecto <input id="sDensity" type="range" min="0" max="5" step="1"><output></output></label>
+      <label class="field">Tipo de papel
+        <select id="sPaper">
+          <option value="tattoo">Papel de tatuaje (recomendado)</option>
+          <option value="sheet">Hoja suelta con posicionado</option>
+        </select>
+      </label>
+      <label class="switch"><input id="sWait" type="checkbox"><span></span>Pedir confirmación antes de cada hoja</label>
+      <label class="switch"><input id="sSkip" type="checkbox"><span></span>No imprimir hojas vacías</label>
+      <details class="adv">
+        <summary>Opciones avanzadas</summary>
+        <label class="switch"><input id="sCompress" type="checkbox"><span></span>Envío comprimido (más rápido)</label>
+        <label class="field">Tamaño de envío Bluetooth (bytes)<input id="sChunk" type="number" min="20" max="512" step="1"></label>
+        <label class="field">Pausa entre envíos (ms)<input id="sDelay" type="number" min="0" max="100" step="1"></label>
+      </details>
+    </div>
+    <div class="card">
+      <h3>Calibración de tamaño</h3>
+      <p class="hint">Imprime la hoja de prueba, mide las dos reglas y escribe lo que miden de verdad.</p>
+      <div class="size-row">
+        <label>Regla de 200 mm<span class="unit-input"><input id="cX" type="number" inputmode="decimal" step="0.5"><em>mm</em></span></label>
+        <label>Regla de 250 mm<span class="unit-input"><input id="cY" type="number" inputmode="decimal" step="0.5"><em>mm</em></span></label>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="cSave" class="secondary">Guardar calibración</button>
+        <button type="button" id="cReset" class="link">Quitar calibración</button>
+      </div>
+      <p class="hint" id="cState"></p>
+    </div>
+    <div class="card">
+      <h3>Copia de seguridad</h3>
+      <p class="hint">Los diseños y clientes se guardan solo en este dispositivo. Haz una copia de vez en cuando.</p>
+      <div class="btn-row">
+        <button type="button" id="bExport" class="secondary">Exportar copia</button>
+        <label class="secondary as-btn"><input id="bImport" type="file" accept="application/json,.json" hidden>Importar copia</label>
+      </div>
+    </div>
+    <div class="card about">
+      <h3>Acerca de</h3>
+      <p>TattooPrint <span id="appVersion"></span> para impresoras Orico A49 / APA49.</p>
+      <p class="hint">La comunicación con la impresora se basa en el proyecto libre <a href="https://github.com/dejniel/timini-print" target="_blank" rel="noopener">TiMini Print</a> (Apache 2.0). Los PDF se leen con <a href="https://mozilla.github.io/pdf.js/" target="_blank" rel="noopener">PDF.js</a> (Apache 2.0). Ver <a href="AVISOS.txt" target="_blank">AVISOS.txt</a>.</p>
+    </div>
+  </section>
+</main>
+
+<nav class="tabbar">
+  <button type="button" data-view="home" class="active"><span>⌂</span>Inicio</button>
+  <button type="button" data-view="editor"><span>✎</span>Editor</button>
+  <button type="button" data-view="sheets"><span>▤</span>Hojas</button>
+  <button type="button" data-view="settings"><span>⚙</span>Ajustes</button>
+</nav>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-box">
+    <h3 id="modalTitle"></h3>
+    <div id="modalBody"></div>
+    <div id="modalActions" class="modal-actions"></div>
+  </div>
+</div>
+<div id="toast" class="toast" hidden></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

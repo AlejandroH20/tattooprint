@@ -1,0 +1,930 @@
+import { A49Printer, buildJob, PRINTER } from './printer.js';
+import {
+  newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
+  computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
+  DEFAULT_ADJUST, cryptoId,
+} from './imaging.js';
+import { sheetsToPdf } from './pdfexport.js';
+import { db, exportBackup, importBackup } from './db.js';
+
+const VERSION = '1.0.0';
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cm = (mm) => (Math.round(mm) / 10).toString().replace('.', ',');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ---------------------------------------------------------------- ajustes
+const DEFAULT_SETTINGS = {
+  density: 3, paper: 'tattoo', waitBetween: true, skipEmpty: true, compress: true,
+  chunk: 180, delay: 6, calib: { x: 1, y: 1 },
+};
+let settings = loadSettings();
+function loadSettings() {
+  try { return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('tp.settings') || '{}') }; }
+  catch (e) { return { ...DEFAULT_SETTINGS }; }
+}
+function saveSettings() { try { localStorage.setItem('tp.settings', JSON.stringify(settings)); } catch (e) {} }
+
+// ---------------------------------------------------------------- estado
+const state = {
+  view: 'home',
+  mode: 'single',          // 'single' | 'multi'
+  design: null,            // diseño en edición
+  recordId: null,          // registro guardado del diseño/hoja actual
+  meta: { client: '', zone: '', name: '' },
+  selected: new Set(),
+  multi: { items: [], page: 0 },
+  editingMultiItem: null,
+  showOrig: false,
+  density: settings.density,
+};
+const printer = new A49Printer();
+
+// ---------------------------------------------------------------- utilidades de interfaz
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), ms);
+}
+
+function modal({ title, body = '', actions = [], dismissable = false }) {
+  const m = $('#modal');
+  $('#modalTitle').textContent = title || '';
+  const b = $('#modalBody');
+  if (typeof body === 'string') b.innerHTML = body; else { b.innerHTML = ''; b.append(body); }
+  const a = $('#modalActions'); a.innerHTML = '';
+  return new Promise((resolve) => {
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.textContent = act.label; btn.className = act.kind || 'secondary';
+      btn.onclick = async () => {
+        if (act.onClick) { const r = await act.onClick(); if (r === false) return; }
+        close(act.value);
+      };
+      a.append(btn);
+    }
+    function close(v) { m.hidden = true; m.onclick = null; resolve(v); }
+    m.onclick = dismissable ? (e) => { if (e.target === m) close(undefined); } : null;
+    m.hidden = false;
+    modal.close = close;
+  });
+}
+function closeModal() { if (modal.close) modal.close(undefined); }
+
+function busy(title, text = '') {
+  modal({ title, body: `<div class="spinner"></div><p class="hint" style="text-align:center">${esc(text)}</p>` });
+}
+
+function canvasToBlob(c, type = 'image/png', q) {
+  if (c.convertToBlob) return c.convertToBlob({ type, quality: q });
+  return new Promise((r) => c.toBlob(r, type, q));
+}
+
+async function thumbOf(canvas, size = 160) {
+  const s = Math.min(1, size / Math.max(canvas.width, canvas.height));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(canvas.width * s)); c.height = Math.max(1, Math.round(canvas.height * s));
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(canvas, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.8);
+}
+
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 20000);
+}
+
+function safeName(s) {
+  return (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Za-z0-9 _.-]/g, '').trim().replace(/\s+/g, '-') || 'diseno';
+}
+
+// ---------------------------------------------------------------- visor con zoom
+class Viewer {
+  constructor(el, { onTap } = {}) {
+    this.el = el; this.canvas = $('canvas', el); this.onTap = onTap;
+    this.s = 1; this.tx = 0; this.ty = 0; this.pointers = new Map();
+    el.addEventListener('pointerdown', (e) => this.down(e));
+    el.addEventListener('pointermove', (e) => this.move(e));
+    el.addEventListener('pointerup', (e) => this.up(e));
+    el.addEventListener('pointercancel', (e) => this.up(e, true));
+    el.addEventListener('wheel', (e) => { e.preventDefault(); const r = el.getBoundingClientRect(); this.zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+    $$('[data-zoom]', el).forEach((b) => b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const z = b.dataset.zoom;
+      if (z === 'fit') this.fit();
+      else this.zoomAt(el.clientWidth / 2, el.clientHeight / 2, z === 'in' ? 1.4 : 1 / 1.4);
+    }));
+    $$('[data-zoom]', el).forEach((b) => b.addEventListener('pointerdown', (e) => e.stopPropagation()));
+  }
+  set(src, keepView = false) {
+    const same = this.canvas.width === src.width && this.canvas.height === src.height;
+    this.canvas.width = src.width; this.canvas.height = src.height;
+    this.canvas.getContext('2d').drawImage(src, 0, 0);
+    if (!keepView || !same || !this._fitted) this.fit(); else this.apply();
+  }
+  fit() {
+    const vw = this.el.clientWidth || 300, vh = this.el.clientHeight || 300;
+    const cw = this.canvas.width || 1, ch = this.canvas.height || 1;
+    this.s = Math.min(vw / cw, vh / ch) * 0.92;
+    this.tx = (vw - cw * this.s) / 2; this.ty = (vh - ch * this.s) / 2;
+    this._fitted = true; this.apply();
+  }
+  apply() { this.canvas.style.transform = `translate(${this.tx}px, ${this.ty}px) scale(${this.s})`; }
+  zoomAt(x, y, f) {
+    const ns = Math.min(40, Math.max(0.02, this.s * f));
+    f = ns / this.s;
+    this.tx = x - (x - this.tx) * f; this.ty = y - (y - this.ty) * f; this.s = ns; this.apply();
+  }
+  local(e) { const r = this.el.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+  down(e) {
+    this.el.setPointerCapture(e.pointerId);
+    const p = this.local(e);
+    this.pointers.set(e.pointerId, p);
+    if (this.pointers.size === 1) { this.start = { ...p, t: Date.now() }; this.moved = 0; }
+    else this.start = null;
+  }
+  move(e) {
+    if (!this.pointers.has(e.pointerId)) return;
+    const p = this.local(e), prev = this.pointers.get(e.pointerId);
+    if (this.pointers.size === 1) {
+      this.tx += p.x - prev.x; this.ty += p.y - prev.y; this.moved += Math.abs(p.x - prev.x) + Math.abs(p.y - prev.y);
+      this.pointers.set(e.pointerId, p); this.apply();
+    } else if (this.pointers.size === 2) {
+      const [a, b] = [...this.pointers.entries()];
+      const other = a[0] === e.pointerId ? b[1] : a[1];
+      const d0 = Math.hypot(prev.x - other.x, prev.y - other.y), d1 = Math.hypot(p.x - other.x, p.y - other.y);
+      const mx = (p.x + other.x) / 2, my = (p.y + other.y) / 2, pmx = (prev.x + other.x) / 2, pmy = (prev.y + other.y) / 2;
+      this.tx += mx - pmx; this.ty += my - pmy;
+      if (d0 > 0) this.zoomAt(mx, my, d1 / d0);
+      this.pointers.set(e.pointerId, p);
+    }
+  }
+  up(e, cancel) {
+    const wasSingle = this.pointers.size === 1 && this.start;
+    this.pointers.delete(e.pointerId);
+    if (!cancel && wasSingle && this.moved < 10 && Date.now() - this.start.t < 500 && this.onTap) {
+      const p = this.local(e);
+      this.onTap((p.x - this.tx) / this.s, (p.y - this.ty) / this.s);
+    }
+    if (this.pointers.size === 1) { const [p] = this.pointers.values(); this.start = null; this.moved = 99; void p; }
+  }
+}
+
+// ---------------------------------------------------------------- navegación
+function show(view) {
+  if ((view === 'editor' || view === 'sheets') && state.mode === 'single' && !state.design) {
+    toast('Primero abre un diseño desde Inicio.'); view = 'home';
+  }
+  if (view === 'sheets' && state.mode === 'multi') view = 'multi';
+  if (view === 'editor' && state.mode === 'multi' && !state.editingMultiItem) {
+    if (!state.multi.items.length) { toast('Añade un diseño a la hoja.'); view = 'multi'; }
+    else { openMultiItemEditor(state.multi.items[0]); return; }
+  }
+  state.view = view;
+  $$('.view').forEach((v) => (v.hidden = v.id !== `view-${view}`));
+  const tab = view === 'multi' ? 'sheets' : view;
+  $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.view === tab));
+  window.scrollTo(0, 0);
+  if (view === 'home') renderHome();
+  if (view === 'editor') { syncEditorControls(); requestAnimationFrame(() => updateEditorPreview(true)); }
+  if (view === 'sheets') { syncSheetControls(); requestAnimationFrame(() => updateSheets(true)); }
+  if (view === 'multi') { requestAnimationFrame(() => renderMulti(true)); }
+  if (view === 'settings') syncSettings();
+}
+$$('.tabbar button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+
+// ---------------------------------------------------------------- abrir archivos
+let pdfjs = null;
+async function loadPdfJs() {
+  if (pdfjs) return pdfjs;
+  pdfjs = await import('../vendor/pdf.min.mjs');
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdf.worker.min.mjs', import.meta.url).href;
+  return pdfjs;
+}
+
+const MAX_SRC = 5000;
+
+async function loadSource(file) {
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+  if (isPdf) {
+    const lib = await loadPdfJs();
+    const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    let pageNo = 1;
+    if (doc.numPages > 1) {
+      const sel = document.createElement('select');
+      sel.style.width = '100%';
+      for (let i = 1; i <= doc.numPages; i++) sel.add(new Option(`Página ${i}`, i));
+      const wrap = document.createElement('div');
+      wrap.innerHTML = `<p class="hint">El PDF tiene ${doc.numPages} páginas. ¿Cuál quieres usar?</p>`;
+      const f = document.createElement('label'); f.className = 'field'; f.append(sel); wrap.append(f);
+      const ok = await modal({ title: 'Elegir página', body: wrap, actions: [{ label: 'Cancelar', value: false }, { label: 'Usar esta página', kind: 'primary', value: true }] });
+      if (!ok) return null;
+      pageNo = +sel.value;
+      busy('Abriendo diseño…');
+    }
+    const page = await doc.getPage(pageNo);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(300 / 72, MAX_SRC / Math.max(base.width, base.height));
+    const vp = page.getViewport({ scale });
+    const c = document.createElement('canvas');
+    c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+    const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvasContext: ctx, viewport: vp, background: 'white' }).promise;
+    const { canvas, box } = autoTrim(c);
+    const pxPerMm = scale * 72 / 25.4;
+    return { canvas, naturalMm: { w: box.w / pxPerMm, h: box.h / pxPerMm }, name: file.name.replace(/\.pdf$/i, '') };
+  }
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch (e) {
+    bmp = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('No se pudo leer la imagen.')); i.src = URL.createObjectURL(file); });
+  }
+  const s = Math.min(1, MAX_SRC / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(bmp, 0, 0, c.width, c.height);
+  const { canvas } = autoTrim(c);
+  return { canvas, naturalMm: null, name: file.name.replace(/\.[a-z0-9]+$/i, '') };
+}
+
+async function sourceFromBlob(blob) {
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  return c;
+}
+
+$('#fileNew').addEventListener('change', async (e) => {
+  const file = e.target.files[0]; e.target.value = '';
+  if (!file) return;
+  busy('Abriendo diseño…', file.name);
+  try {
+    const src = await loadSource(file);
+    if (!src) { closeModal(); return; }
+    const d = newDesign(src.canvas, src.naturalMm ? { widthMm: Math.round(src.naturalMm.w), heightMm: Math.round(src.naturalMm.h) } : { widthMm: 150 });
+    d.name = src.name;
+    state.mode = 'single'; state.design = d; state.recordId = null;
+    state.meta = { client: '', zone: '', name: src.name };
+    state.selected.clear(); state.density = settings.density; state.editingMultiItem = null;
+    closeModal();
+    show('editor');
+  } catch (err) {
+    console.error(err);
+    await modal({ title: 'No se pudo abrir', body: `<p>${esc(err.message || err)}</p>`, actions: [{ label: 'Vale', kind: 'primary' }] });
+  }
+});
+
+// ---------------------------------------------------------------- editor
+const editorViewer = new Viewer($('#editorViewer'));
+let previewTimer = null;
+
+function previewKey(d, maxPx) {
+  return JSON.stringify([d.id, d.srcVersion || 0, d.rotation, d.mirrorH, d.mirrorV, d.widthMm, d.heightMm, d.adjust, settings.calib, maxPx]);
+}
+function getPreview(d, maxPx = 1400) {
+  const k = previewKey(d, maxPx);
+  d._pv = d._pv || {};
+  if (!d._pv[k]) {
+    d._pv = {}; // una sola en caché por tamaño
+    d._pv[k] = renderPreview(d, settings.calib, maxPx);
+  }
+  return d._pv[k];
+}
+
+function editingDesign() { return state.editingMultiItem || state.design; }
+
+function syncEditorControls() {
+  const d = editingDesign(); if (!d) return;
+  $('#wCm').value = (d.widthMm / 10).toFixed(1);
+  $('#hCm').value = (d.heightMm / 10).toFixed(1);
+  $('#lock').classList.toggle('on', d.lockRatio);
+  $('#mirH').classList.toggle('on', d.mirrorH);
+  $('#mirV').classList.toggle('on', d.mirrorV);
+  $('#showOrig').classList.toggle('on', state.showOrig);
+  $$('#modeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === d.adjust.mode));
+  setSlider('#aThr', d.adjust.threshold);
+  setSlider('#aSens', d.adjust.edgeSens);
+  setSlider('#aLine', d.adjust.lineWidth, (v) => `${(v / 8).toFixed(2).replace('.', ',')} mm`);
+  setSlider('#aBri', d.adjust.brightness);
+  setSlider('#aCon', d.adjust.contrast);
+  $('#aInv').checked = d.adjust.invert;
+  $$('.sliders .sl[data-modes]').forEach((l) => (l.hidden = !l.dataset.modes.split(' ').includes(d.adjust.mode)));
+  const multi = !!state.editingMultiItem;
+  $('#editorBack').hidden = !multi;
+  $('#toSheets').hidden = multi;
+  updateSizeHint();
+}
+
+function setSlider(sel, v, fmt) {
+  const i = $(sel); i.value = v;
+  const o = i.parentElement.querySelector('output');
+  i._fmt = fmt || ((x) => String(x));
+  o.textContent = i._fmt(+i.value);
+}
+
+function updateSizeHint() {
+  const d = editingDesign(); if (!d) return;
+  if (state.editingMultiItem) { $('#sizeHint').textContent = 'Este diseño va en la hoja con varios diseños.'; return; }
+  const g = computeTiles(designDots(d, settings.calib), d.tiling);
+  const n = g.nx * g.ny;
+  $('#sizeHint').textContent = n === 1 ? 'Cabe en una sola hoja.' : `Se repartirá en ${n} hojas (${g.nx} × ${g.ny}).`;
+}
+
+function updateEditorPreview(refit = false) {
+  const d = editingDesign(); if (!d) return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => {
+    let c;
+    if (state.showOrig) {
+      const dots = designDots(d, settings.calib);
+      const s = Math.min(1, 1400 / Math.max(dots.w, dots.h));
+      c = renderRegion(d, dots, 0, 0, dots.w, dots.h, s);
+    } else c = getPreview(d).canvas;
+    editorViewer.set(c, !refit);
+    $('#editorBadge').textContent = `${cm(d.widthMm)} × ${cm(d.heightMm)} cm`;
+  }, refit ? 0 : 120);
+}
+
+function onSizeInput(which) {
+  const d = editingDesign(); if (!d) return;
+  const v = parseFloat(String($(which === 'w' ? '#wCm' : '#hCm').value).replace(',', '.'));
+  if (!(v > 0)) return;
+  const asp = designAspect(d);
+  if (which === 'w') { d.widthMm = v * 10; if (d.lockRatio) { d.heightMm = Math.round(d.widthMm * asp * 10) / 10; $('#hCm').value = (d.heightMm / 10).toFixed(1); } }
+  else { d.heightMm = v * 10; if (d.lockRatio) { d.widthMm = Math.round(d.heightMm / asp * 10) / 10; $('#wCm').value = (d.widthMm / 10).toFixed(1); } }
+  updateSizeHint(); updateEditorPreview();
+}
+$('#wCm').addEventListener('input', () => onSizeInput('w'));
+$('#hCm').addEventListener('input', () => onSizeInput('h'));
+$('#lock').addEventListener('click', () => {
+  const d = editingDesign(); d.lockRatio = !d.lockRatio;
+  if (d.lockRatio) { d.heightMm = Math.round(d.widthMm * designAspect(d) * 10) / 10; }
+  syncEditorControls(); updateEditorPreview();
+});
+function rotate(delta) {
+  const d = editingDesign(); if (!d) return;
+  d.rotation = (d.rotation + delta + 360) % 360;
+  [d.widthMm, d.heightMm] = [d.heightMm, d.widthMm];
+  syncEditorControls(); updateEditorPreview(true);
+}
+$('#rotL').addEventListener('click', () => rotate(-90));
+$('#rotR').addEventListener('click', () => rotate(90));
+$('#mirH').addEventListener('click', () => { const d = editingDesign(); d.mirrorH = !d.mirrorH; syncEditorControls(); updateEditorPreview(); });
+$('#mirV').addEventListener('click', () => { const d = editingDesign(); d.mirrorV = !d.mirrorV; syncEditorControls(); updateEditorPreview(); });
+$('#showOrig').addEventListener('click', () => { state.showOrig = !state.showOrig; syncEditorControls(); updateEditorPreview(); });
+$$('#modeSeg button').forEach((b) => b.addEventListener('click', () => {
+  const d = editingDesign(); d.adjust.mode = b.dataset.v; syncEditorControls(); updateEditorPreview();
+}));
+const sliderMap = { '#aThr': 'threshold', '#aSens': 'edgeSens', '#aLine': 'lineWidth', '#aBri': 'brightness', '#aCon': 'contrast' };
+for (const [sel, key] of Object.entries(sliderMap)) {
+  $(sel).addEventListener('input', (e) => {
+    const d = editingDesign(); d.adjust[key] = +e.target.value;
+    e.target.parentElement.querySelector('output').textContent = e.target._fmt(+e.target.value);
+    updateEditorPreview();
+  });
+}
+$('#aInv').addEventListener('change', (e) => { editingDesign().adjust.invert = e.target.checked; updateEditorPreview(); });
+$('#aReset').addEventListener('click', () => { const d = editingDesign(); d.adjust = { ...DEFAULT_ADJUST }; syncEditorControls(); updateEditorPreview(); });
+$('#toSheets').addEventListener('click', () => show('sheets'));
+$('#editorBack').addEventListener('click', () => { state.editingMultiItem = null; show('multi'); });
+
+// ---------------------------------------------------------------- hojas
+const sheetsViewer = new Viewer($('#sheetsViewer'), { onTap: (x, y) => tapSheet(x, y) });
+let sheetLayout = null;
+
+function syncSheetControls() {
+  const d = state.design; if (!d) return;
+  const t = d.tiling;
+  $$('#joinSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === t.join));
+  $$('#orientSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === t.orientation));
+  $('#ovRow').hidden = t.join !== 'solape';
+  setSlider('#ovMm', t.overlapMm, (v) => `${cm(v)} cm`);
+  $('#marks').checked = t.marks;
+  setSlider('#density', state.density, densityLabel);
+}
+function densityLabel(v) { return ['Muy clara', 'Clara', 'Media-clara', 'Media', 'Oscura', 'Muy oscura'][v] || v; }
+
+function updateSheets(refit = false) {
+  const d = state.design; if (!d) return;
+  const dots = designDots(d, settings.calib);
+  const grid = computeTiles(dots, d.tiling);
+  const pv = getPreview(d, 1600);
+  const s = pv.scale;
+  // límites de la cuadrícula
+  const minX = Math.min(0, ...grid.tiles.map((t) => t.x)), minY = Math.min(0, ...grid.tiles.map((t) => t.y));
+  const maxX = Math.max(dots.w, ...grid.tiles.map((t) => t.x + t.w)), maxY = Math.max(dots.h, ...grid.tiles.map((t) => t.y + t.h));
+  const pad = 12;
+  const W = Math.ceil((maxX - minX) * s) + pad * 2, H = Math.ceil((maxY - minY) * s) + pad * 2;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#d9d3c9'; ctx.fillRect(0, 0, W, H);
+  const ox = pad - minX * s, oy = pad - minY * s;
+  // papel de cada hoja
+  ctx.fillStyle = '#fff';
+  for (const t of grid.tiles) ctx.fillRect(ox + t.x * s, oy + t.y * s, t.w * s, t.h * s);
+  ctx.drawImage(pv.canvas, ox, oy);
+  // vacías según la vista previa
+  const empty = new Set();
+  const pw = pv.canvas.width, ph = pv.canvas.height;
+  for (const t of grid.tiles) {
+    const x0 = Math.max(0, Math.floor(t.x * s)), y0 = Math.max(0, Math.floor(t.y * s));
+    const x1 = Math.min(pw, Math.ceil((t.x + t.w) * s)), y1 = Math.min(ph, Math.ceil((t.y + t.h) * s));
+    let ink = false;
+    for (let y = y0; y < y1 && !ink; y++) for (let x = x0; x < x1; x++) if (pv.bits[y * pw + x]) { ink = true; break; }
+    if (!ink) empty.add(t.label);
+  }
+  // solapes
+  if (grid.overlap > 0) {
+    ctx.fillStyle = 'rgba(224, 82, 58, 0.16)';
+    for (const t of grid.tiles) {
+      if (t.i < grid.nx - 1) ctx.fillRect(ox + (t.x + t.w - grid.overlap) * s, oy + t.y * s, grid.overlap * s, t.h * s);
+      if (t.j < grid.ny - 1) ctx.fillRect(ox + t.x * s, oy + (t.y + t.h - grid.overlap) * s, t.w * s, grid.overlap * s);
+    }
+  }
+  const fs = Math.max(14, Math.min(64, Math.min(grid.tw, grid.th) * s * 0.12));
+  for (const t of grid.tiles) {
+    const x = ox + t.x * s, y = oy + t.y * s, w = t.w * s, h = t.h * s;
+    const sel = state.selected.has(t.label), em = empty.has(t.label);
+    if (em) {
+      ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+      ctx.strokeStyle = 'rgba(0,0,0,0.12)'; ctx.lineWidth = 2;
+      for (let k = -h; k < w; k += 14) { ctx.beginPath(); ctx.moveTo(x + k, y); ctx.lineTo(x + k + h, y + h); ctx.stroke(); }
+      ctx.restore();
+    }
+    if (sel) { ctx.fillStyle = 'rgba(87,179,124,0.22)'; ctx.fillRect(x, y, w, h); }
+    ctx.strokeStyle = sel ? '#2e8b57' : '#c0392b'; ctx.lineWidth = sel ? 4 : 2;
+    ctx.setLineDash(sel ? [] : [8, 5]); ctx.strokeRect(x + 1, y + 1, w - 2, h - 2); ctx.setLineDash([]);
+    ctx.font = `bold ${fs}px system-ui, sans-serif`;
+    const label = em ? `${t.label} · vacía` : t.label;
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = sel ? '#2e8b57' : em ? '#8a8073' : '#c0392b';
+    ctx.fillRect(x + 6, y + 6, tw + fs * 0.6, fs * 1.4);
+    ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + 6 + fs * 0.3, y + 6 + fs * 0.72);
+  }
+  sheetLayout = { grid, s, ox, oy, empty };
+  sheetsViewer.set(c, !refit);
+  const n = grid.tiles.length, ne = empty.size;
+  const used = settings.skipEmpty ? n - ne : n;
+  $('#sheetsSummary').innerHTML = `<b>${cm(d.widthMm)} × ${cm(d.heightMm)} cm</b> · ${n === 1 ? '1 hoja' : `${n} hojas (${grid.nx} × ${grid.ny})`}${grid.landscape ? ', giradas' : ''}${ne && settings.skipEmpty ? ` · se imprimen ${used}, ${ne} vacía${ne > 1 ? 's' : ''}` : ''}`;
+  const selN = [...state.selected].filter((l) => grid.tiles.some((t) => t.label === l)).length;
+  $('#printSel').disabled = selN === 0;
+  $('#printSel').textContent = selN ? `Imprimir seleccionadas (${selN})` : 'Imprimir seleccionadas';
+  $('#printAll').textContent = `Imprimir todas (${used})`;
+}
+
+function tapSheet(px, py) {
+  if (!sheetLayout) return;
+  const { grid, s, ox, oy } = sheetLayout;
+  const x = (px - ox) / s, y = (py - oy) / s;
+  // la hoja cuyo centro está más cerca, entre las que contienen el punto
+  const hits = grid.tiles.filter((t) => x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h);
+  if (!hits.length) return;
+  hits.sort((a, b) => Math.hypot(a.x + a.w / 2 - x, a.y + a.h / 2 - y) - Math.hypot(b.x + b.w / 2 - x, b.y + b.h / 2 - y));
+  const l = hits[0].label;
+  if (state.selected.has(l)) state.selected.delete(l); else state.selected.add(l);
+  updateSheets();
+}
+
+$$('#joinSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.join = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
+$$('#orientSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.orientation = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
+$('#ovMm').addEventListener('input', (e) => { state.design.tiling.overlapMm = +e.target.value; e.target.parentElement.querySelector('output').textContent = `${cm(+e.target.value)} cm`; updateSheets(); });
+$('#marks').addEventListener('change', (e) => { state.design.tiling.marks = e.target.checked; updateSheets(true); });
+$$('.nudge [data-nx], .nudge [data-ny]').forEach((b) => b.addEventListener('click', () => {
+  const t = state.design.tiling;
+  if (b.dataset.nx) t.offsetX = (t.offsetX || 0) + +b.dataset.nx;
+  if (b.dataset.ny) t.offsetY = (t.offsetY || 0) + +b.dataset.ny;
+  // limitar al margen libre
+  const g = computeTiles(designDots(state.design, settings.calib), t);
+  const lim = (v, slack) => Math.max(-slack / 2 / PRINTER.dotsPerMm, Math.min(slack / 2 / PRINTER.dotsPerMm, v));
+  t.offsetX = Math.round(lim(t.offsetX, g.slackX)); t.offsetY = Math.round(lim(t.offsetY, g.slackY));
+  if (!g.slackX && b.dataset.nx || !g.slackY && b.dataset.ny) toast('No hay margen libre para mover los cortes en esa dirección.');
+  updateSheets();
+}));
+$('.nudge [data-center]').addEventListener('click', () => { state.design.tiling.offsetX = 0; state.design.tiling.offsetY = 0; updateSheets(); });
+$('#density').addEventListener('input', (e) => { state.density = +e.target.value; e.target.parentElement.querySelector('output').textContent = densityLabel(state.density); });
+
+function singleJobs(onlySelected) {
+  const d = state.design;
+  const grid = computeTiles(designDots(d, settings.calib), d.tiling);
+  const tiles = grid.tiles.filter((t) => !onlySelected || state.selected.has(t.label));
+  const info = { client: state.meta.client, widthMm: d.widthMm, heightMm: d.heightMm };
+  return tiles.map((t) => ({ label: t.label, make: () => composeSheet(d, grid, t, info) }));
+}
+
+$('#printAll').addEventListener('click', async () => { if (await askSave()) printSheets(singleJobs(false)); });
+$('#printSel').addEventListener('click', async () => { if (await askSave()) printSheets(singleJobs(true)); });
+$('#exportPdf').addEventListener('click', () => exportPdf(singleJobs(state.selected.size > 0)));
+$('#saveDesign').addEventListener('click', () => saveCurrent(true));
+
+// ---------------------------------------------------------------- impresión
+async function ensureConnected() {
+  if (!A49Printer.supported()) {
+    await modal({ title: 'Bluetooth no disponible', body: '<p>Este navegador no puede conectar con la impresora. Abre TattooPrint con Chrome en Android, o usa «Exportar PDF».</p>', actions: [{ label: 'Vale', kind: 'primary' }] });
+    return false;
+  }
+  if (printer.connected) return true;
+  busy('Conectando con la impresora…');
+  try { await printer.reconnect(); closeModal(); return true; } catch (e) { /* hay que buscarla */ }
+  const ok = await modal({
+    title: 'Conectar la impresora',
+    body: '<p>Enciende la Orico A49 y pulsa «Buscar». Elige <b>apa49_…</b> en la lista.</p><p class="hint">Si no aparece, prueba en Ajustes con «mostrar todos los dispositivos».</p>',
+    actions: [
+      { label: 'Cancelar', value: false },
+      { label: 'Buscar', kind: 'primary', value: true, onClick: async () => { try { await printer.choose(false); return true; } catch (e) { toast(friendlyBtError(e)); return false; } } },
+    ],
+  });
+  return !!ok && printer.connected;
+}
+
+function friendlyBtError(e) {
+  const m = String(e && (e.message || e));
+  if (/cancel/i.test(m) || e.name === 'NotFoundError') return 'No se eligió ninguna impresora.';
+  if (/globally disabled|not available|adapter/i.test(m)) return 'Activa el Bluetooth del móvil.';
+  return m;
+}
+
+async function printSheets(jobs) {
+  if (!jobs.length) { toast('No hay hojas que imprimir.'); return; }
+  if (!(await ensureConnected())) return;
+  printer.chunk = settings.chunk; printer.delay = settings.delay;
+  const body = document.createElement('div');
+  body.innerHTML = '<p id="pTxt"></p><div class="progress"><div id="pBar"></div></div><p class="hint" id="pSub"></p>';
+  let cancel = false;
+  modal({ title: 'Imprimiendo', body, actions: [{ label: 'Parar después de esta hoja', onClick: () => { cancel = true; $('#pSub').textContent = 'Se parará al terminar esta hoja.'; return false; } }] });
+  setChip();
+  let done = 0, skipped = 0;
+  const total = jobs.length;
+  for (let k = 0; k < jobs.length && !cancel; k++) {
+    const job = jobs[k];
+    const setTxt = (t) => { const e = $('#pTxt'); if (e) e.textContent = t; };
+    const setBar = (f) => { const e = $('#pBar'); if (e) e.style.width = `${Math.round(f * 100)}%`; };
+    setTxt(`Preparando hoja ${job.label} (${k + 1} de ${total})…`); setBar(0);
+    await sleep(40);
+    const sheet = job.make();
+    if (sheet.empty && settings.skipEmpty) { skipped++; continue; }
+    if (done > 0 && settings.waitBetween) {
+      const go = await modal({ title: `Siguiente: hoja ${job.label}`, body: `<p>Coloca una hoja nueva en la impresora y pulsa «Imprimir».</p><p class="hint">Hoja ${k + 1} de ${total}.</p>`, actions: [{ label: 'Terminar', value: false }, { label: `Imprimir ${job.label}`, kind: 'primary', value: true }] });
+      if (!go) break;
+      modal({ title: 'Imprimiendo', body, actions: [{ label: 'Parar después de esta hoja', onClick: () => { cancel = true; $('#pSub').textContent = 'Se parará al terminar esta hoja.'; return false; } }] });
+    }
+    let retry = true;
+    while (retry) {
+      retry = false;
+      try {
+        setTxt(`Imprimiendo hoja ${job.label} (${k + 1} de ${total})`);
+        const steps = buildJob(sheet, { density: state.density, paper: settings.paper, compress: settings.compress });
+        await printer.runJob(steps, (f) => setBar(f));
+        setBar(1); done++;
+      } catch (err) {
+        console.error(err);
+        const r = await modal({ title: `Problema con la hoja ${job.label}`, body: `<p>${esc(err.message || err)}</p>`, actions: [{ label: 'Cancelar', value: 'cancel' }, { label: 'Saltar', value: 'skip' }, { label: 'Reintentar', kind: 'primary', value: 'retry' }] });
+        if (r === 'retry') {
+          if (!printer.connected) { try { await printer.reconnect(); } catch (e) { if (!(await ensureConnected())) { cancel = true; break; } } }
+          modal({ title: 'Imprimiendo', body, actions: [] });
+          retry = true;
+        } else if (r === 'cancel') cancel = true;
+      }
+    }
+  }
+  closeModal(); setChip();
+  toast(`${done} hoja${done === 1 ? '' : 's'} impresa${done === 1 ? '' : 's'}${skipped ? ` · ${skipped} vacía${skipped > 1 ? 's' : ''} sin imprimir` : ''}.`, 4000);
+  if (done && state.recordId) {
+    const rec = await db.get(state.recordId);
+    if (rec) { rec.lastPrintedAt = Date.now(); await db.put(rec); }
+  }
+}
+
+async function exportPdf(jobs) {
+  if (!jobs.length) return;
+  busy('Preparando PDF…');
+  await sleep(40);
+  const sheets = [];
+  for (const j of jobs) { const s = j.make(); if (!(s.empty && settings.skipEmpty)) sheets.push(s); await sleep(0); }
+  const blob = sheetsToPdf(sheets);
+  closeModal();
+  const name = `TattooPrint-${safeName(state.meta.client || state.meta.name)}-${new Date().toISOString().slice(0, 10)}.pdf`;
+  const file = new File([blob], name, { type: 'application/pdf' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    const how = await modal({ title: 'PDF listo', body: `<p>${sheets.length} hoja${sheets.length === 1 ? '' : 's'} tamaño carta, a tamaño real.</p>`, actions: [{ label: 'Descargar', value: 'dl' }, { label: 'Compartir', kind: 'primary', value: 'share' }], dismissable: true });
+    if (how === 'share') { try { await navigator.share({ files: [file], title: name }); } catch (e) {} return; }
+    if (how !== 'dl') return;
+  }
+  download(blob, name);
+}
+
+// ---------------------------------------------------------------- guardar
+const ZONES = ['Antebrazo', 'Brazo', 'Hombro', 'Espalda', 'Pecho', 'Costado', 'Abdomen', 'Muslo', 'Gemelo', 'Pierna', 'Mano', 'Pie', 'Cuello', 'Nuca', 'Muñeca', 'Tobillo'];
+
+async function askMeta(title, confirmLabel) {
+  const recs = await db.all();
+  const clients = [...new Set(recs.map((r) => r.client).filter(Boolean))].sort();
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `
+    <label class="field">Cliente<input id="mClient" list="dlClients" value="${esc(state.meta.client)}" placeholder="Nombre del cliente"></label>
+    <label class="field">Zona del cuerpo<input id="mZone" list="dlZones" value="${esc(state.meta.zone)}" placeholder="Por ejemplo, antebrazo"></label>
+    <label class="field">Nombre del diseño<input id="mName" value="${esc(state.meta.name)}" placeholder="Opcional"></label>
+    <datalist id="dlClients">${clients.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
+    <datalist id="dlZones">${ZONES.map((z) => `<option value="${z}">`).join('')}</datalist>`;
+  const v = await modal({
+    title, body: wrap, actions: [{ label: 'Ahora no', value: 'skip' }, { label: confirmLabel, kind: 'primary', value: 'save', onClick: () => { state.meta = { client: $('#mClient').value.trim(), zone: $('#mZone').value.trim(), name: $('#mName').value.trim() }; } }],
+  });
+  return v;
+}
+
+async function askSave() {
+  if (state.recordId) { await saveCurrent(false); return true; }
+  const v = await askMeta('Guardar en el historial', 'Guardar e imprimir');
+  if (v === 'save') await saveCurrent(false, true);
+  return v === 'save' || v === 'skip';
+}
+
+function designSettings(d) {
+  return { rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, adjust: { ...d.adjust }, tiling: { ...d.tiling }, name: d.name };
+}
+async function sourceBlobOf(d) {
+  if (!d._blob) d._blob = await canvasToBlob(d.source, 'image/png');
+  return d._blob;
+}
+
+async function saveCurrent(interactive, metaDone = false) {
+  if (interactive && !metaDone) {
+    const v = await askMeta('Guardar diseño', 'Guardar');
+    if (v !== 'save') return;
+  }
+  const now = Date.now();
+  const rec = (state.recordId && (await db.get(state.recordId))) || { id: cryptoId(), createdAt: now };
+  Object.assign(rec, { client: state.meta.client, zone: state.meta.zone, name: state.meta.name, updatedAt: now, density: state.density });
+  if (state.mode === 'single') {
+    const d = state.design;
+    rec.type = 'single';
+    rec.single = { settings: designSettings(d), sourceBlob: await sourceBlobOf(d) };
+    rec.thumb = await thumbOf(getPreview(d).canvas);
+    rec.summary = `${cm(d.widthMm)} × ${cm(d.heightMm)} cm`;
+  } else {
+    rec.type = 'multi';
+    const items = [];
+    for (const d of state.multi.items) items.push({ settings: designSettings(d), sourceBlob: await sourceBlobOf(d) });
+    rec.multi = { items };
+    const pages = packDesigns(state.multi.items, settings.calib).pages;
+    rec.thumb = pages.length ? await thumbOf(renderPackedPreview(pages[0], 0.12)) : '';
+    rec.summary = `${state.multi.items.length} diseños en ${pages.length} hoja${pages.length === 1 ? '' : 's'}`;
+  }
+  await db.put(rec);
+  state.recordId = rec.id;
+  if (interactive) toast('Guardado.');
+}
+
+// ---------------------------------------------------------------- inicio / historial
+async function renderHome() {
+  const list = $('#historyList');
+  const q = $('#search').value.trim().toLowerCase();
+  let recs = [];
+  try { recs = await db.all(); } catch (e) { console.error(e); }
+  recs.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const f = recs.filter((r) => !q || [r.client, r.zone, r.name].some((x) => (x || '').toLowerCase().includes(q)));
+  $('#historyEmpty').hidden = recs.length > 0;
+  const groups = new Map();
+  for (const r of f) { const k = r.client || 'Sin cliente'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+  list.innerHTML = '';
+  for (const [client, items] of groups) {
+    const g = document.createElement('div'); g.className = 'client-group';
+    g.innerHTML = `<h4>${esc(client)}</h4>`;
+    for (const r of items) {
+      const el = document.createElement('div'); el.className = 'item';
+      const date = new Date(r.lastPrintedAt || r.updatedAt).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
+      el.innerHTML = `<img alt="" src="${r.thumb || ''}"><div><div class="t">${esc(r.name || (r.type === 'multi' ? 'Hoja con varios diseños' : 'Diseño'))}</div><div class="s">${esc([r.zone, r.summary].filter(Boolean).join(' · '))}</div><div class="s">${r.lastPrintedAt ? 'Impreso ' : 'Guardado '}${date}</div></div>
+        <div class="acts"><button type="button" data-a="open">Abrir</button><button type="button" data-a="print">Imprimir</button><button type="button" data-a="del" class="del">Borrar</button></div>`;
+      el.querySelector('[data-a=open]').onclick = () => openRecord(r.id, false);
+      el.querySelector('[data-a=print]').onclick = () => openRecord(r.id, true);
+      el.querySelector('[data-a=del]').onclick = async () => {
+        const ok = await modal({ title: 'Borrar diseño', body: `<p>Se borrará «${esc(r.name || 'Diseño')}» de ${esc(r.client || 'sin cliente')}. No se puede deshacer.</p>`, actions: [{ label: 'Cancelar', value: false }, { label: 'Borrar', kind: 'primary', value: true }] });
+        if (ok) { await db.del(r.id); if (state.recordId === r.id) state.recordId = null; renderHome(); }
+      };
+      g.append(el);
+    }
+    list.append(g);
+  }
+}
+$('#search').addEventListener('input', () => renderHome());
+
+async function designFromSaved(item) {
+  const src = await sourceFromBlob(item.sourceBlob);
+  const d = newDesign(src, {});
+  Object.assign(d, structuredClone(item.settings));
+  d.adjust = { ...DEFAULT_ADJUST, ...d.adjust };
+  d._blob = item.sourceBlob;
+  return d;
+}
+
+async function openRecord(id, toPrint) {
+  busy('Abriendo…');
+  try {
+    const r = await db.get(id);
+    state.recordId = r.id; state.meta = { client: r.client || '', zone: r.zone || '', name: r.name || '' };
+    state.density = r.density ?? settings.density; state.selected.clear(); state.editingMultiItem = null;
+    if (r.type === 'multi') {
+      state.mode = 'multi'; state.multi = { items: [], page: 0 };
+      for (const it of r.multi.items) state.multi.items.push(await designFromSaved(it));
+      closeModal(); show('multi');
+    } else {
+      state.mode = 'single'; state.design = await designFromSaved(r.single);
+      closeModal(); show(toPrint ? 'sheets' : 'editor');
+    }
+  } catch (e) {
+    console.error(e); closeModal(); toast('No se pudo abrir el diseño.');
+  }
+}
+
+// ---------------------------------------------------------------- varios en una hoja
+const multiViewer = new Viewer($('#multiViewer'));
+
+$('#btnNewMulti').addEventListener('click', () => {
+  state.mode = 'multi'; state.multi = { items: [], page: 0 }; state.recordId = null;
+  state.meta = { client: '', zone: '', name: '' }; state.density = settings.density; state.editingMultiItem = null;
+  show('multi');
+});
+
+$('#fileMulti').addEventListener('change', async (e) => {
+  const files = [...e.target.files]; e.target.value = '';
+  for (const file of files) {
+    busy('Añadiendo diseño…', file.name);
+    try {
+      const src = await loadSource(file);
+      if (!src) continue;
+      let w = 60, h;
+      if (src.naturalMm) {
+        const k = Math.min(1, 80 / src.naturalMm.w, 120 / src.naturalMm.h);
+        w = Math.round(src.naturalMm.w * k); h = Math.round(src.naturalMm.h * k);
+      }
+      const d = newDesign(src.canvas, h ? { widthMm: w, heightMm: h } : { widthMm: w });
+      d.name = src.name;
+      state.multi.items.push(d);
+    } catch (err) { console.error(err); toast(`No se pudo abrir ${file.name}`); }
+  }
+  closeModal();
+  renderMulti(true);
+});
+
+function renderPackedPreview(page, scale) {
+  const W = Math.round(PRINTER.widthDots * scale), H = Math.round(PRINTER.sheetHeightDots * scale);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+  for (const p of page.placements) {
+    const pv = getPreview(p.d, 700).canvas;
+    ctx.save();
+    ctx.translate(p.x * scale, p.y * scale);
+    if (p.rot) { ctx.translate(p.w * scale, 0); ctx.rotate(Math.PI / 2); }
+    ctx.drawImage(pv, 0, 0, p.dots.w * scale, p.dots.h * scale);
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(192,57,43,0.5)'; ctx.setLineDash([6, 4]);
+    ctx.strokeRect(p.x * scale + 0.5, p.y * scale + 0.5, p.w * scale - 1, p.h * scale - 1); ctx.setLineDash([]);
+  }
+  return c;
+}
+
+function renderMulti(refit = false) {
+  const items = state.multi.items;
+  const list = $('#multiList'); list.innerHTML = '';
+  items.forEach((d, idx) => {
+    const el = document.createElement('div'); el.className = 'mitem';
+    const img = document.createElement('img'); img.alt = '';
+    thumbOf(getPreview(d, 700).canvas, 120).then((u) => (img.src = u));
+    const mid = document.createElement('div');
+    mid.innerHTML = `<div class="s" style="font-size:13px;color:var(--muted);margin-bottom:4px">${esc(d.name || `Diseño ${idx + 1}`)} · alto ${cm(d.heightMm)} cm</div><span class="unit-input"><input type="number" inputmode="decimal" step="0.1" min="0.5" value="${(d.widthMm / 10).toFixed(1)}" aria-label="Ancho en cm"><em>cm</em></span>`;
+    const inp = mid.querySelector('input');
+    inp.addEventListener('change', () => {
+      const v = parseFloat(inp.value.replace(',', '.'));
+      if (v > 0) { d.widthMm = v * 10; if (d.lockRatio) d.heightMm = Math.round(d.widthMm * designAspect(d) * 10) / 10; renderMulti(); }
+    });
+    const acts = document.createElement('div'); acts.className = 'acts';
+    acts.innerHTML = '<button type="button" data-a="edit">Editar</button><button type="button" data-a="dup">⧉</button><button type="button" data-a="del">✕</button>';
+    acts.querySelector('[data-a=edit]').onclick = () => openMultiItemEditor(d);
+    acts.querySelector('[data-a=dup]').onclick = () => {
+      const c = newDesign(d.source, {}); Object.assign(c, structuredClone(designSettings(d))); c._blob = d._blob;
+      items.splice(idx + 1, 0, c); renderMulti();
+    };
+    acts.querySelector('[data-a=del]').onclick = () => { items.splice(idx, 1); renderMulti(); };
+    el.append(img, mid, acts);
+    list.append(el);
+  });
+  const { pages, tooBig } = packDesigns(items, settings.calib);
+  if (tooBig.length) toast(`${tooBig.length} diseño(s) no caben en una hoja; usa «Nuevo diseño» para dividirlos.`, 4000);
+  state.multi.page = Math.min(state.multi.page, Math.max(0, pages.length - 1));
+  $('#multiPager').hidden = pages.length <= 1;
+  $('#mPage').textContent = `Hoja ${state.multi.page + 1} de ${pages.length}`;
+  const page = pages[state.multi.page] || { placements: [] };
+  multiViewer.set(renderPackedPreview(page, 0.4), !refit);
+  $('#multiBadge').textContent = items.length ? `${items.length} diseño${items.length === 1 ? '' : 's'} · ${pages.length} hoja${pages.length === 1 ? '' : 's'}${tooBig.length ? ` · ${tooBig.length} no cabe${tooBig.length > 1 ? 'n' : ''}` : ''}` : 'Añade diseños abajo';
+  $('#mPrint').textContent = pages.length > 1 ? `Imprimir ${pages.length} hojas` : 'Imprimir';
+  setSlider('#mDensity', state.density, densityLabel);
+  state.multi.pages = pages;
+}
+$('#mPrev').addEventListener('click', () => { state.multi.page = Math.max(0, state.multi.page - 1); renderMulti(); });
+$('#mNext').addEventListener('click', () => { state.multi.page++; renderMulti(); });
+$('#mDensity').addEventListener('input', (e) => { state.density = +e.target.value; e.target.parentElement.querySelector('output').textContent = densityLabel(state.density); });
+
+function multiJobs() {
+  const pages = packDesigns(state.multi.items, settings.calib).pages;
+  return pages.map((p, k) => ({ label: String(k + 1), make: () => composePackedSheet(p) }));
+}
+$('#mPrint').addEventListener('click', async () => {
+  if (!state.multi.items.length) { toast('Añade al menos un diseño.'); return; }
+  if (await askSave()) printSheets(multiJobs());
+});
+$('#mPdf').addEventListener('click', () => { if (state.multi.items.length) exportPdf(multiJobs()); });
+$('#mSave').addEventListener('click', () => { if (state.multi.items.length) saveCurrent(true); });
+
+function openMultiItemEditor(d) {
+  state.editingMultiItem = d;
+  state.view = 'editor';
+  $$('.view').forEach((v) => (v.hidden = v.id !== 'view-editor'));
+  $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.view === 'editor'));
+  syncEditorControls(); requestAnimationFrame(() => updateEditorPreview(true));
+}
+
+// ---------------------------------------------------------------- ajustes
+function syncSettings() {
+  setSlider('#sDensity', settings.density, densityLabel);
+  $('#sPaper').value = settings.paper;
+  $('#sWait').checked = settings.waitBetween;
+  $('#sSkip').checked = settings.skipEmpty;
+  $('#sCompress').checked = settings.compress;
+  $('#sChunk').value = settings.chunk;
+  $('#sDelay').value = settings.delay;
+  $('#cX').value = (200 * settings.calib.x).toFixed(1);
+  $('#cY').value = (250 * settings.calib.y).toFixed(1);
+  $('#cState').textContent = settings.calib.x === 1 && settings.calib.y === 1 ? 'Sin calibración (tamaño estándar).'
+    : `Corrección activa: ancho ×${(1 / settings.calib.x).toFixed(4)}, alto ×${(1 / settings.calib.y).toFixed(4)}.`;
+  setChip();
+}
+$('#sDensity').addEventListener('input', (e) => { settings.density = +e.target.value; state.density = settings.density; e.target.parentElement.querySelector('output').textContent = densityLabel(settings.density); saveSettings(); });
+$('#sPaper').addEventListener('change', (e) => { settings.paper = e.target.value; saveSettings(); });
+$('#sWait').addEventListener('change', (e) => { settings.waitBetween = e.target.checked; saveSettings(); });
+$('#sSkip').addEventListener('change', (e) => { settings.skipEmpty = e.target.checked; saveSettings(); });
+$('#sCompress').addEventListener('change', (e) => { settings.compress = e.target.checked; saveSettings(); });
+$('#sChunk').addEventListener('change', (e) => { settings.chunk = Math.max(20, Math.min(512, +e.target.value || 180)); saveSettings(); });
+$('#sDelay').addEventListener('change', (e) => { settings.delay = Math.max(0, Math.min(100, +e.target.value || 0)); saveSettings(); });
+$('#cSave').addEventListener('click', () => {
+  const x = parseFloat($('#cX').value.replace(',', '.')), y = parseFloat($('#cY').value.replace(',', '.'));
+  if (!(x > 150 && x < 250 && y > 200 && y < 300)) { toast('Las medidas no parecen correctas.'); return; }
+  // si la regla de 200 mm mide x, hay que multiplicar por 200/x
+  settings.calib = { x: (200 / x) * settings.calib.x, y: (250 / y) * settings.calib.y };
+  saveSettings(); syncSettings(); toast('Calibración guardada.');
+});
+$('#cReset').addEventListener('click', () => { settings.calib = { x: 1, y: 1 }; saveSettings(); syncSettings(); });
+
+$('#btnFind').addEventListener('click', async () => { try { await printer.choose(false); toast('Impresora conectada.'); } catch (e) { toast(friendlyBtError(e)); } setChip(); });
+$('#btnFindAll').addEventListener('click', async () => { try { await printer.choose(true); toast('Impresora conectada.'); } catch (e) { toast(friendlyBtError(e)); } setChip(); });
+$('#btnDisconnect').addEventListener('click', () => { printer.disconnect(); setChip(); });
+$('#btnFeed').addEventListener('click', async () => { if (await ensureConnected()) { try { await printer.feed(96); } catch (e) { toast(String(e.message || e)); } } });
+$('#btnTest').addEventListener('click', () => printSheets([{ label: 'prueba', make: () => calibrationSheet() }]));
+
+$('#bExport').addEventListener('click', async () => {
+  busy('Preparando copia…');
+  try { const b = await exportBackup(); closeModal(); download(b, `TattooPrint-copia-${new Date().toISOString().slice(0, 10)}.json`); }
+  catch (e) { closeModal(); toast('No se pudo exportar.'); }
+});
+$('#bImport').addEventListener('change', async (e) => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  busy('Importando copia…');
+  try { const n = await importBackup(f); closeModal(); toast(`${n} diseños importados.`); }
+  catch (err) { closeModal(); toast(err.message || 'No se pudo importar.'); }
+});
+
+// ---------------------------------------------------------------- estado de la impresora
+function setChip() {
+  const chip = $('#printerChip');
+  chip.classList.toggle('on', printer.connected && !printer.busy);
+  chip.classList.toggle('busy', printer.busy);
+  chip.classList.toggle('off', !printer.connected);
+  $('.chip-text', chip).textContent = printer.connected ? (printer.busy ? 'Imprimiendo…' : printer.name || 'Conectada') : 'Sin impresora';
+  const st = $('#printerState');
+  if (st) st.textContent = printer.connected ? `Conectada a ${printer.name}.` : (A49Printer.supported() ? 'No conectada.' : 'Este navegador no tiene Bluetooth.');
+}
+printer.addEventListener('change', setChip);
+$('#printerChip').addEventListener('click', async () => {
+  if (printer.connected) { show('settings'); return; }
+  if (await ensureConnected()) toast('Impresora conectada.');
+  setChip();
+});
+
+// ---------------------------------------------------------------- arranque
+$('#appVersion').textContent = `v${VERSION}`;
+if (!A49Printer.supported()) $('#noBluetooth').hidden = false;
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+window.addEventListener('resize', () => {
+  if (state.view === 'editor') editorViewer.fit();
+  if (state.view === 'sheets') sheetsViewer.fit();
+  if (state.view === 'multi') multiViewer.fit();
+});
+show('home');
+setChip();
+
+// para pruebas
+window.__tp = { state, settings, printer, computeTiles, designDots, orientedSize };
