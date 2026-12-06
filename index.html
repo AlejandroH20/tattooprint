@@ -65,18 +65,31 @@
     </div>
     <div class="card">
       <h3>Imagen</h3>
+      <h4 class="first">Qué imprimir</h4>
+      <div class="seg layer-seg">
+        <button type="button" data-v="completa">Completa</button>
+        <button type="button" data-v="lineas">Solo líneas</button>
+        <button type="button" data-v="sombras">Solo sombras</button>
+      </div>
+      <p class="hint" id="layerHint"></p>
+      <h4 id="modeTitle">Estilo</h4>
       <div class="seg" id="modeSeg">
         <button type="button" data-v="umbral">Línea</button>
         <button type="button" data-v="contorno">Contorno</button>
         <button type="button" data-v="tramado">Sombras</button>
       </div>
       <div class="sliders">
+        <label class="sl" data-modes="lineas-capa sombras-capa">Umbral de línea <input id="aLineThr" type="range" min="20" max="200"><output></output></label>
         <label class="sl" data-modes="umbral tramado">Umbral <input id="aThr" type="range" min="20" max="240"><output></output></label>
+        <label class="sl" data-modes="sombras-capa">Límite de sombra <input id="aShade" type="range" min="120" max="250"><output></output></label>
         <label class="sl" data-modes="contorno">Sensibilidad <input id="aSens" type="range" min="1" max="100"><output></output></label>
-        <label class="sl" data-modes="contorno">Grosor de línea <input id="aLine" type="range" min="1" max="8"><output></output></label>
+        <label class="sl" data-modes="contorno sombras-capa">Grosor de línea <input id="aLine" type="range" min="1" max="8"><output></output></label>
         <label class="sl">Brillo <input id="aBri" type="range" min="-100" max="100"><output></output></label>
         <label class="sl">Contraste <input id="aCon" type="range" min="-100" max="100"><output></output></label>
       </div>
+      <h4>Limpieza</h4>
+      <label class="sl">Quitar puntos sueltos <input id="aSpeck" type="range" min="0" max="6" step="1"><output></output></label>
+      <label class="sl">Engordar líneas <input id="aThick" type="range" min="0" max="4" step="1"><output></output></label>
       <div class="row-between">
         <label class="switch"><input id="aInv" type="checkbox"><span></span>Invertir colores</label>
         <button type="button" id="aReset" class="link">Restablecer</button>
@@ -114,6 +127,8 @@
       <div class="row-between">
         <label class="switch"><input id="marks" type="checkbox"><span></span>Marcas, código y regla</label>
       </div>
+      <label class="switch"><input id="axisV" type="checkbox"><span></span>Línea central vertical</label>
+      <label class="switch"><input id="axisH" type="checkbox"><span></span>Línea central horizontal</label>
       <h4>Mover los cortes</h4>
       <div class="nudge">
         <button type="button" data-nx="-5">←</button><button type="button" data-ny="-5">↑</button>
@@ -124,6 +139,11 @@
     </div>
     <div class="card">
       <h3>Impresión</h3>
+      <div class="seg layer-seg">
+        <button type="button" data-v="completa">Completa</button>
+        <button type="button" data-v="lineas">Solo líneas</button>
+        <button type="button" data-v="sombras">Solo sombras</button>
+      </div>
       <label class="sl">Oscuridad <input id="density" type="range" min="0" max="5" step="1"><output></output></label>
       <div class="btn-col">
         <button type="button" id="printAll" class="primary">Imprimir todas</button>

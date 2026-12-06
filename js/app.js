@@ -2,12 +2,12 @@ import { A49Printer, buildJob, PRINTER } from './printer.js';
 import {
   newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
   computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
-  DEFAULT_ADJUST, cryptoId,
+  DEFAULT_ADJUST, cryptoId, overlapMarks,
 } from './imaging.js';
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -305,13 +305,22 @@ function syncEditorControls() {
   $('#mirV').classList.toggle('on', d.mirrorV);
   $('#showOrig').classList.toggle('on', state.showOrig);
   $$('#modeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === d.adjust.mode));
+  const layer = d.adjust.layer || 'completa';
+  $$('.layer-seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === layer));
+  $('#modeSeg').hidden = layer !== 'completa'; $('#modeTitle').hidden = layer !== 'completa';
+  $('#layerHint').textContent = layer === 'lineas' ? 'Solo lo más oscuro: el trazo de línea.' : layer === 'sombras' ? 'El borde de las zonas grises, para marcar dónde va la sombra.' : '';
+  setSlider('#aShade', d.adjust.shade);
+  setSlider('#aLineThr', d.adjust.lineThr);
+  setSlider('#aSpeck', d.adjust.despeckle, (v) => v ? `hasta ${cm(v * 5)} mm` : 'No');
+  setSlider('#aThick', d.adjust.thicken, (v) => v ? `+${cm(v * 1.25)} mm` : 'No');
   setSlider('#aThr', d.adjust.threshold);
   setSlider('#aSens', d.adjust.edgeSens);
   setSlider('#aLine', d.adjust.lineWidth, (v) => `${(v / 8).toFixed(2).replace('.', ',')} mm`);
   setSlider('#aBri', d.adjust.brightness);
   setSlider('#aCon', d.adjust.contrast);
   $('#aInv').checked = d.adjust.invert;
-  $$('.sliders .sl[data-modes]').forEach((l) => (l.hidden = !l.dataset.modes.split(' ').includes(d.adjust.mode)));
+  const key = layer === 'completa' ? d.adjust.mode : `${layer}-capa`;
+  $$('.sliders .sl[data-modes]').forEach((l) => (l.hidden = !l.dataset.modes.split(' ').includes(key)));
   const multi = !!state.editingMultiItem;
   $('#editorBack').hidden = !multi;
   $('#toSheets').hidden = multi;
@@ -378,7 +387,7 @@ $('#showOrig').addEventListener('click', () => { state.showOrig = !state.showOri
 $$('#modeSeg button').forEach((b) => b.addEventListener('click', () => {
   const d = editingDesign(); d.adjust.mode = b.dataset.v; syncEditorControls(); updateEditorPreview();
 }));
-const sliderMap = { '#aThr': 'threshold', '#aSens': 'edgeSens', '#aLine': 'lineWidth', '#aBri': 'brightness', '#aCon': 'contrast' };
+const sliderMap = { '#aLineThr': 'lineThr', '#aShade': 'shade', '#aSpeck': 'despeckle', '#aThick': 'thicken', '#aThr': 'threshold', '#aSens': 'edgeSens', '#aLine': 'lineWidth', '#aBri': 'brightness', '#aCon': 'contrast' };
 for (const [sel, key] of Object.entries(sliderMap)) {
   $(sel).addEventListener('input', (e) => {
     const d = editingDesign(); d.adjust[key] = +e.target.value;
@@ -386,6 +395,11 @@ for (const [sel, key] of Object.entries(sliderMap)) {
     updateEditorPreview();
   });
 }
+$$('.layer-seg button').forEach((b) => b.addEventListener('click', () => {
+  const d = state.view === 'sheets' ? state.design : editingDesign(); if (!d) return;
+  d.adjust.layer = b.dataset.v;
+  if (state.view === 'sheets') { syncSheetControls(); updateSheets(); } else { syncEditorControls(); updateEditorPreview(); }
+}));
 $('#aInv').addEventListener('change', (e) => { editingDesign().adjust.invert = e.target.checked; updateEditorPreview(); });
 $('#aReset').addEventListener('click', () => { const d = editingDesign(); d.adjust = { ...DEFAULT_ADJUST }; syncEditorControls(); updateEditorPreview(); });
 $('#toSheets').addEventListener('click', () => show('sheets'));
@@ -403,6 +417,8 @@ function syncSheetControls() {
   $('#ovRow').hidden = t.join !== 'solape';
   setSlider('#ovMm', t.overlapMm, (v) => `${cm(v)} cm`);
   $('#marks').checked = t.marks;
+  $('#axisV').checked = !!t.axisV; $('#axisH').checked = !!t.axisH;
+  $$('#view-sheets .layer-seg button').forEach((b) => b.classList.toggle('on', b.dataset.v === (d.adjust.layer || 'completa')));
   setSlider('#density', state.density, densityLabel);
 }
 function densityLabel(v) { return ['Muy clara', 'Clara', 'Media-clara', 'Media', 'Oscura', 'Muy oscura'][v] || v; }
@@ -426,6 +442,12 @@ function updateSheets(refit = false) {
   ctx.fillStyle = '#fff';
   for (const t of grid.tiles) ctx.fillRect(ox + t.x * s, oy + t.y * s, t.w * s, t.h * s);
   ctx.drawImage(pv.canvas, ox, oy);
+  if (d.tiling.axisV || d.tiling.axisH) {
+    ctx.save(); ctx.strokeStyle = '#1f6fb2'; ctx.lineWidth = 2; ctx.setLineDash([12, 4, 2, 4]);
+    if (d.tiling.axisV) { ctx.beginPath(); ctx.moveTo(ox + dots.w * s / 2, oy); ctx.lineTo(ox + dots.w * s / 2, oy + dots.h * s); ctx.stroke(); }
+    if (d.tiling.axisH) { ctx.beginPath(); ctx.moveTo(ox, oy + dots.h * s / 2); ctx.lineTo(ox + dots.w * s, oy + dots.h * s / 2); ctx.stroke(); }
+    ctx.restore();
+  }
   // vacías según la vista previa
   const empty = new Set();
   const pw = pv.canvas.width, ph = pv.canvas.height;
@@ -438,13 +460,13 @@ function updateSheets(refit = false) {
   }
   // solapes
   if (grid.overlap > 0) {
-    ctx.fillStyle = 'rgba(224, 82, 58, 0.16)';
+    ctx.fillStyle = 'rgba(224, 82, 58, 0.07)';
     for (const t of grid.tiles) {
       if (t.i < grid.nx - 1) ctx.fillRect(ox + (t.x + t.w - grid.overlap) * s, oy + t.y * s, grid.overlap * s, t.h * s);
       if (t.j < grid.ny - 1) ctx.fillRect(ox + t.x * s, oy + (t.y + t.h - grid.overlap) * s, t.w * s, grid.overlap * s);
     }
   }
-  const fs = Math.max(14, Math.min(64, Math.min(grid.tw, grid.th) * s * 0.12));
+  const fs = Math.max(11, Math.min(20, Math.min(grid.tw, grid.th) * s * 0.05));
   for (const t of grid.tiles) {
     const x = ox + t.x * s, y = oy + t.y * s, w = t.w * s, h = t.h * s;
     const sel = state.selected.has(t.label), em = empty.has(t.label);
@@ -455,15 +477,24 @@ function updateSheets(refit = false) {
       ctx.restore();
     }
     if (sel) { ctx.fillStyle = 'rgba(87,179,124,0.22)'; ctx.fillRect(x, y, w, h); }
-    ctx.strokeStyle = sel ? '#2e8b57' : '#c0392b'; ctx.lineWidth = sel ? 4 : 2;
+    ctx.strokeStyle = sel ? '#2e8b57' : 'rgba(192,57,43,0.7)'; ctx.lineWidth = sel ? 3 : 1.25;
     ctx.setLineDash(sel ? [] : [8, 5]); ctx.strokeRect(x + 1, y + 1, w - 2, h - 2); ctx.setLineDash([]);
     ctx.font = `bold ${fs}px system-ui, sans-serif`;
-    const label = em ? `${t.label} · vacía` : t.label;
+    const label = em ? `${t.label} vacía` : t.label;
     const tw = ctx.measureText(label).width;
     ctx.fillStyle = sel ? '#2e8b57' : em ? '#8a8073' : '#c0392b';
-    ctx.fillRect(x + 6, y + 6, tw + fs * 0.6, fs * 1.4);
+    ctx.globalAlpha = 0.85; ctx.fillRect(x + 3, y + 3, tw + fs * 0.5, fs * 1.3); ctx.globalAlpha = 1;
     ctx.fillStyle = '#fff'; ctx.textBaseline = 'middle';
-    ctx.fillText(label, x + 6 + fs * 0.3, y + 6 + fs * 0.72);
+    ctx.fillText(label, x + 3 + fs * 0.25, y + 3 + fs * 0.67);
+  }
+  if (d.tiling.marks && grid.overlap && grid.tiles.length > 1) {
+    ctx.strokeStyle = '#1f6fb2'; ctx.lineWidth = 2;
+    const r = Math.max(5, 14 * s);
+    for (const m of overlapMarks(d, grid)) {
+      const x = ox + m.x * s, y = oy + m.y * s;
+      ctx.beginPath(); ctx.moveTo(x - r, y); ctx.lineTo(x + r, y); ctx.moveTo(x, y - r); ctx.lineTo(x, y + r); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, r * 0.57, 0, Math.PI * 2); ctx.stroke();
+    }
   }
   sheetLayout = { grid, s, ox, oy, empty };
   sheetsViewer.set(c, !refit);
@@ -493,6 +524,8 @@ $$('#joinSeg button').forEach((b) => b.addEventListener('click', () => { state.d
 $$('#orientSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.orientation = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
 $('#ovMm').addEventListener('input', (e) => { state.design.tiling.overlapMm = +e.target.value; e.target.parentElement.querySelector('output').textContent = `${cm(+e.target.value)} cm`; updateSheets(); });
 $('#marks').addEventListener('change', (e) => { state.design.tiling.marks = e.target.checked; updateSheets(true); });
+$('#axisV').addEventListener('change', (e) => { state.design.tiling.axisV = e.target.checked; updateSheets(); });
+$('#axisH').addEventListener('change', (e) => { state.design.tiling.axisH = e.target.checked; updateSheets(); });
 $$('.nudge [data-nx], .nudge [data-ny]').forEach((b) => b.addEventListener('click', () => {
   const t = state.design.tiling;
   if (b.dataset.nx) t.offsetX = (t.offsetX || 0) + +b.dataset.nx;
@@ -511,7 +544,7 @@ function singleJobs(onlySelected) {
   const d = state.design;
   const grid = computeTiles(designDots(d, settings.calib), d.tiling);
   const tiles = grid.tiles.filter((t) => !onlySelected || state.selected.has(t.label));
-  const info = { client: state.meta.client, widthMm: d.widthMm, heightMm: d.heightMm };
+  const info = { client: state.meta.client, widthMm: d.widthMm, heightMm: d.heightMm, layer: d.adjust.layer };
   return tiles.map((t) => ({ label: t.label, make: () => composeSheet(d, grid, t, info) }));
 }
 

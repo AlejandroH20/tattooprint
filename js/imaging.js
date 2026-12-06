@@ -12,6 +12,11 @@ export const DEFAULT_ADJUST = {
   invert: false,
   edgeSens: 50,
   lineWidth: 2,       // grosor de contorno en puntos de impresión
+  layer: 'completa',  // 'completa' | 'lineas' | 'sombras'
+  lineThr: 100,       // por debajo de este gris es trazo (capas)
+  shade: 215,         // gris más claro que cuenta como sombra
+  despeckle: 0,       // quitar puntos sueltos: 0 = no; n × 0,5 mm de diámetro
+  thicken: 0,         // engordar líneas, en puntos (0,125 mm cada uno)
 };
 
 export function newDesign(source, opts = {}) {
@@ -111,6 +116,85 @@ function toGray(canvas, adj) {
 export function processCanvas(canvas, adj, scale = 1) {
   const w = canvas.width, h = canvas.height, n = w * h;
   const g = toGray(canvas, adj);
+  let bits;
+  if (adj.layer === 'lineas') {
+    bits = new Uint8Array(n);
+    for (let i = 0; i < n; i++) bits[i] = g[i] < adj.lineThr ? 1 : 0;
+  } else if (adj.layer === 'sombras') {
+    bits = shadeOutline(g, w, h, adj, scale);
+  } else {
+    bits = processMode(g, w, h, adj, scale);
+  }
+  return cleanUp(bits, w, h, adj, scale);
+}
+
+/** Borde de las zonas grises (entre el umbral de línea y el límite de sombra). */
+function shadeOutline(g, w, h, adj, scale) {
+  const n = w * h;
+  const mask = new Uint8Array(n);
+  const lo = Math.min(adj.lineThr, adj.shade - 1);
+  for (let i = 0; i < n; i++) mask[i] = g[i] >= lo && g[i] < adj.shade ? 1 : 0;
+  // fuera las manchitas de menos de ~2 mm de lado
+  removeSmall(mask, w, h, Math.round(Math.pow(2 * 8 * scale, 2)));
+  // el borde = la zona menos su interior
+  const inv = new Uint8Array(n);
+  for (let i = 0; i < n; i++) inv[i] = mask[i] ? 0 : 1;
+  // rellena agujeritos dentro de la sombra (puntos de tinta, ruido)
+  removeSmall(inv, w, h, Math.round(Math.pow(2 * 8 * scale, 2)));
+  for (let i = 0; i < n; i++) mask[i] = inv[i] ? 0 : 1;
+  const grown = new Uint8Array(n);
+  dilate(inv, grown, w, h, 1);
+  const edge = new Uint8Array(n);
+  for (let i = 0; i < n; i++) edge[i] = mask[i] && grown[i] ? 1 : 0;
+  const r = Math.max(0, Math.round((adj.lineWidth * scale - 1) / 2));
+  if (!r) return edge;
+  const out = new Uint8Array(n); dilate(edge, out, w, h, r); return out;
+}
+
+function cleanUp(bits, w, h, adj, scale) {
+  if (adj.despeckle > 0) {
+    const d = adj.despeckle * 0.5 * 8 * scale; // diámetro en píxeles
+    removeSmall(bits, w, h, Math.max(1, Math.round(Math.PI / 4 * d * d)));
+  }
+  if (adj.thicken > 0) {
+    const r = Math.round(adj.thicken * scale);
+    if (r > 0) { const out = new Uint8Array(w * h); dilate(bits, out, w, h, r); return out; }
+  }
+  return bits;
+}
+
+/** Borra las manchas negras de menos de `minArea` píxeles (vecindad de 8). */
+export function removeSmall(bits, w, h, minArea) {
+  if (minArea <= 1) return bits;
+  const n = w * h;
+  const seen = new Uint8Array(n);
+  const stack = new Int32Array(n);
+  const comp = new Int32Array(Math.min(n, minArea));
+  for (let start = 0; start < n; start++) {
+    if (!bits[start] || seen[start]) continue;
+    let sp = 0, count = 0;
+    stack[sp++] = start; seen[start] = 1;
+    while (sp) {
+      const i = stack[--sp];
+      if (count < comp.length) comp[count] = i;
+      count++;
+      const x = i % w, y = (i - x) / w;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy; if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx; if (xx < 0 || xx >= w) continue;
+          const j = yy * w + xx;
+          if (bits[j] && !seen[j]) { seen[j] = 1; stack[sp++] = j; }
+        }
+      }
+    }
+    if (count < minArea) for (let k = 0; k < count; k++) bits[comp[k]] = 0;
+  }
+  return bits;
+}
+
+function processMode(g, w, h, adj, scale) {
+  const n = w * h;
   const bits = new Uint8Array(n);
   if (adj.mode === 'tramado' || adj.mode === 'gris') {
     // Atkinson
@@ -289,7 +373,7 @@ export function rowLetter(j) {
 
 /** Procesa la zona de una hoja a resolución de impresión. */
 export function renderTileBits(d, grid, tile) {
-  const PAD = 6;
+  const PAD = (d.adjust.despeckle > 0 || d.adjust.layer === 'sombras') ? 40 : 6;
   const c = renderRegion(d, grid.dots, tile.x - PAD, tile.y - PAD, tile.w + 2 * PAD, tile.h + 2 * PAD, 1);
   const full = processCanvas(c, d.adjust, 1);
   const fw = c.width;
@@ -319,25 +403,6 @@ function setPx(bits, w, h, x, y, v = 1) {
   if (x < 0 || y < 0 || x >= w || y >= h) return;
   bits[y * w + x] = v;
 }
-function drawCross(bits, w, h, cx, cy, size = 36, thick = 3) {
-  // contorno blanco para que se vea encima de tinta
-  for (let t = -thick - 2; t <= thick + 2; t++) {
-    for (let k = -size - 2; k <= size + 2; k++) {
-      setPx(bits, w, h, cx + k, cy + t, 0); setPx(bits, w, h, cx + t, cy + k, 0);
-    }
-  }
-  for (let t = -thick; t <= thick; t++) {
-    for (let k = -size; k <= size; k++) {
-      setPx(bits, w, h, cx + k, cy + t, 1); setPx(bits, w, h, cx + t, cy + k, 1);
-    }
-  }
-  // círculo
-  const r = Math.round(size * 0.55);
-  for (let a = 0; a < 360; a += 1) {
-    const x = Math.round(cx + r * Math.cos(a * Math.PI / 180)), y = Math.round(cy + r * Math.sin(a * Math.PI / 180));
-    setPx(bits, w, h, x, y, 1); setPx(bits, w, h, x + 1, y, 1);
-  }
-}
 function dashV(bits, w, h, x, dash = 10, gap = 10) {
   for (let y = 0; y < h; y++) if ((y % (dash + gap)) < dash) { setPx(bits, w, h, x, y); setPx(bits, w, h, x + 1, y); }
 }
@@ -345,20 +410,115 @@ function dashH(bits, w, h, y, dash = 10, gap = 10) {
   for (let x = 0; x < w; x++) if ((x % (dash + gap)) < dash) { setPx(bits, w, h, x, y); setPx(bits, w, h, x, y + 1); }
 }
 
-function addMarks(bits, grid, tile) {
+const MARK_ARM = 14, MARK_R = 8, MARK_CLEAR = 18;
+
+function drawMark(bits, w, h, cx, cy, halo) {
+  if (halo) {
+    for (let y = -MARK_CLEAR; y <= MARK_CLEAR; y++) for (let x = -MARK_CLEAR; x <= MARK_CLEAR; x++) {
+      if (x * x + y * y <= MARK_CLEAR * MARK_CLEAR) setPx(bits, w, h, cx + x, cy + y, 0);
+    }
+  }
+  for (let k = -MARK_ARM; k <= MARK_ARM; k++) for (let t = -1; t <= 0; t++) {
+    setPx(bits, w, h, cx + k, cy + t, 1); setPx(bits, w, h, cx + t, cy + k, 1);
+  }
+  for (let a = 0; a < 360; a += 2) {
+    const x = Math.round(cx + MARK_R * Math.cos(a * Math.PI / 180)), y = Math.round(cy + MARK_R * Math.sin(a * Math.PI / 180));
+    setPx(bits, w, h, x, y, 1);
+  }
+}
+
+/**
+ * Busca, en cada franja de solape, dos huecos sin dibujo para las marcas de
+ * alineación. Devuelve posiciones en puntos del diseño (las mismas para las dos hojas).
+ */
+export function overlapMarks(d, grid) {
+  if (grid._marks) return grid._marks;
+  const o = grid.overlap, D = grid.dots, marks = [];
+  if (!o) return (grid._marks = marks);
+  const sc = 0.25; // 2 píxeles por mm
+  for (const t of grid.tiles) {
+    const edges = [];
+    if (t.i < grid.nx - 1) edges.push({ axis: 'v', x: t.x + t.w - o, y: Math.max(t.y, 0), w: o, h: Math.min(t.y + t.h, D.h) - Math.max(t.y, 0) });
+    if (t.j < grid.ny - 1) edges.push({ axis: 'h', x: Math.max(t.x, 0), y: t.y + t.h - o, w: Math.min(t.x + t.w, D.w) - Math.max(t.x, 0), h: o });
+    for (const e of edges) {
+      if (e.w <= 0 || e.h <= 0) continue;
+      const c = renderRegion(d, D, e.x, e.y, e.w, e.h, sc);
+      const ink = processCanvas(c, d.adjust, sc);
+      const W = c.width, H = c.height;
+      // integral de tinta
+      const I = new Int32Array((W + 1) * (H + 1));
+      for (let y = 0; y < H; y++) { let row = 0; for (let x = 0; x < W; x++) { row += ink[y * W + x]; I[(y + 1) * (W + 1) + x + 1] = I[y * (W + 1) + x + 1] + row; } }
+      const R = Math.ceil(MARK_CLEAR * sc) + 1;
+      const box = (cx, cy) => {
+        const x0 = Math.max(0, cx - R), y0 = Math.max(0, cy - R), x1 = Math.min(W, cx + R + 1), y1 = Math.min(H, cy + R + 1);
+        return I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0];
+      };
+      const along = e.axis === 'v' ? H : W, across = e.axis === 'v' ? W : H;
+      const vMin = Math.min(R, Math.floor(across / 2)), vMax = Math.max(vMin, across - 1 - R);
+      const margin = Math.min(Math.round(along * 0.08), 40);
+      for (const [a, b, target] of [[margin, along / 2, along * 0.25], [along / 2, along - margin, along * 0.75]]) {
+        let best = null;
+        for (let u = Math.ceil(a); u < b; u++) {
+          for (let v = vMin; v <= vMax; v++) {
+            const cx = e.axis === 'v' ? v : u, cy = e.axis === 'v' ? u : v;
+            const cost = box(cx, cy) * 1000 + Math.abs(u - target) + Math.abs(v - across / 2) * 0.5;
+            if (!best || cost < best.cost) best = { cost, cx, cy, ink: box(cx, cy) };
+          }
+        }
+        if (best) marks.push({ x: Math.round(e.x + (best.cx + 0.5) / sc), y: Math.round(e.y + (best.cy + 0.5) / sc), ink: best.ink > 0 });
+      }
+    }
+  }
+  return (grid._marks = marks);
+}
+
+function addMarks(bits, grid, tile, d) {
   const w = tile.w, h = tile.h, o = grid.overlap;
   const left = tile.i > 0, right = tile.i < grid.nx - 1, up = tile.j > 0, down = tile.j < grid.ny - 1;
   if (o > 0) {
-    if (right) { dashV(bits, w, h, w - o); drawCross(bits, w, h, w - Math.round(o / 2), Math.round(h * 0.25)); drawCross(bits, w, h, w - Math.round(o / 2), Math.round(h * 0.75)); }
-    if (left) { dashV(bits, w, h, o - 2); drawCross(bits, w, h, Math.round(o / 2), Math.round(h * 0.25)); drawCross(bits, w, h, Math.round(o / 2), Math.round(h * 0.75)); }
-    if (down) { dashH(bits, w, h, h - o); drawCross(bits, w, h, Math.round(w * 0.25), h - Math.round(o / 2)); drawCross(bits, w, h, Math.round(w * 0.75), h - Math.round(o / 2)); }
-    if (up) { dashH(bits, w, h, o - 2); drawCross(bits, w, h, Math.round(w * 0.25), Math.round(o / 2)); drawCross(bits, w, h, Math.round(w * 0.75), Math.round(o / 2)); }
+    for (const m of overlapMarks(d, grid)) {
+      const x = m.x - tile.x, y = m.y - tile.y;
+      if (x >= -MARK_CLEAR && y >= -MARK_CLEAR && x < w + MARK_CLEAR && y < h + MARK_CLEAR) drawMark(bits, w, h, x, y, m.ink);
+    }
+    // muescas cortas en el borde de la hoja donde empieza el solape
+    const tick = 24;
+    const tv = (x) => { for (let y = 0; y < tick; y++) { setPx(bits, w, h, x, y); setPx(bits, w, h, x + 1, y); setPx(bits, w, h, x, h - 1 - y); setPx(bits, w, h, x + 1, h - 1 - y); } };
+    const th = (y) => { for (let x = 0; x < tick; x++) { setPx(bits, w, h, x, y); setPx(bits, w, h, x, y + 1); setPx(bits, w, h, w - 1 - x, y); setPx(bits, w, h, w - 1 - x, y + 1); } };
+    if (right) tv(w - o); if (left) tv(o - 2); if (down) th(h - o); if (up) th(o - 2);
   } else {
-    // borde con borde: línea de corte punteada en los lados que tocan otra hoja
-    if (right) dashV(bits, w, h, w - 2, 4, 8);
-    if (left) dashV(bits, w, h, 0, 4, 8);
-    if (down) dashH(bits, w, h, h - 2, 4, 8);
-    if (up) dashH(bits, w, h, 0, 4, 8);
+    // borde con borde: línea de corte fina y punteada en los lados que tocan otra hoja
+    if (right) dashV(bits, w, h, w - 1, 3, 9);
+    if (left) dashV(bits, w, h, 0, 3, 9);
+    if (down) dashH(bits, w, h, h - 1, 3, 9);
+    if (up) dashH(bits, w, h, 0, 3, 9);
+  }
+}
+
+// Línea central: trazo-punto, con un hueco blanco a cada lado para que se vea sobre la tinta.
+function axisPattern(k) { const m = k % 44; return m < 24 ? 1 : (m >= 32 && m < 36) ? 1 : 0; }
+function addAxes(bits, grid, tile, t) {
+  const w = tile.w, h = tile.h, D = grid.dots;
+  const x0 = Math.max(0, -tile.y), y1 = Math.min(h, D.h - tile.y); // filas dentro del diseño
+  if (t.axisV) {
+    const cx = Math.round(D.w / 2) - tile.x;
+    if (cx >= -3 && cx < w + 3) {
+      for (let y = x0; y < y1; y++) {
+        const on = axisPattern(y + tile.y);
+        for (let k = -3; k <= 3; k++) setPx(bits, w, h, cx + k, y, 0);
+        if (on) { setPx(bits, w, h, cx - 1, y, 1); setPx(bits, w, h, cx, y, 1); setPx(bits, w, h, cx + 1, y, 1); }
+      }
+    }
+  }
+  if (t.axisH) {
+    const cy = Math.round(D.h / 2) - tile.y;
+    const xa = Math.max(0, -tile.x), xb = Math.min(w, D.w - tile.x);
+    if (cy >= -3 && cy < h + 3) {
+      for (let x = xa; x < xb; x++) {
+        const on = axisPattern(x + tile.x);
+        for (let k = -3; k <= 3; k++) setPx(bits, w, h, x, cy + k, 0);
+        if (on) { setPx(bits, w, h, x, cy - 1, 1); setPx(bits, w, h, x, cy, 1); setPx(bits, w, h, x, cy + 1, 1); }
+      }
+    }
   }
 }
 
@@ -395,7 +555,7 @@ function renderFooter(grid, tile, info) {
   ctx.font = '22px sans-serif';
   const tx = mx + grid.nx * cell + 14;
   const txt = [info.client, `${fmt(info.widthMm / 10)}×${fmt(info.heightMm / 10)} cm`,
-    grid.overlap ? `solape ${fmt(grid.overlap / MM / 10)} cm` : 'borde con borde', grid.landscape ? 'hoja girada' : '']
+    grid.overlap ? `solape ${fmt(grid.overlap / MM / 10)} cm` : 'borde con borde', grid.landscape ? 'hoja girada' : '', info.layer === 'lineas' ? 'solo líneas' : info.layer === 'sombras' ? 'solo sombras' : '']
     .filter(Boolean).join(' · ');
   ctx.fillText(txt, tx, H / 2 + 1, W - tx - 440);
   // regla de 5 cm
@@ -425,7 +585,8 @@ const fmt = (v) => (Math.round(v * 10) / 10).toString().replace('.', ',');
 export function composeSheet(d, grid, tile, info) {
   let bits = renderTileBits(d, grid, tile);
   const empty = !hasInk(bits);
-  if (grid.tiles.length > 1 && grid.footer) addMarks(bits, grid, tile);
+  if (grid.tiles.length > 1 && grid.footer) addMarks(bits, grid, tile, d);
+  if (d.tiling.axisV || d.tiling.axisH) addAxes(bits, grid, tile, d.tiling);
   let w = tile.w, h = tile.h;
   if (grid.landscape) { bits = rotateCW(bits, w, h); [w, h] = [h, w]; }
   // ajustar al ancho de la impresora
