@@ -113,19 +113,27 @@ const PREFERRED_WRITE = [u16('ff02'), u16('ffe1'), u16('ff12'), u16('ae01'), u16
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const hex = (a) => Array.from(a, (b) => b.toString(16).padStart(2, '0')).join(' ');
+const findOk = (r) => { for (let i = 0; i + 1 < r.length; i++) if (r[i] === 0x4f && r[i + 1] === 0x4b) return i; return -1; };
+
 export class A49Printer extends EventTarget {
   constructor() {
     super();
     this.device = null; this.writer = null; this.notifiers = [];
-    this.rx = []; this.waiters = [];
-    this.chunk = 180; this.delay = 6;
-    this.busy = false;
+    this.rx = []; this.chunk = 180; this.delay = 6;
+    this.busy = false; this.log = []; this.warnings = [];
   }
 
   static supported() { return typeof navigator !== 'undefined' && !!navigator.bluetooth; }
 
   get connected() { return !!(this.device && this.device.gatt && this.device.gatt.connected && this.writer); }
   get name() { return this.device ? this.device.name : ''; }
+
+  _log(dir, text) {
+    const t = new Date().toISOString().slice(11, 23);
+    this.log.push(`${t} ${dir} ${text}`);
+    if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
+  }
 
   async choose(showAll = false) {
     const opts = showAll
@@ -138,11 +146,15 @@ export class A49Printer extends EventTarget {
           optionalServices: KNOWN_SERVICES,
         };
     this.device = await navigator.bluetooth.requestDevice(opts);
+    this._watch();
+    await this.connect();
+  }
+
+  _watch() {
     this.device.addEventListener('gattserverdisconnected', () => {
-      this.writer = null;
+      this.writer = null; this._log('--', 'desconectada');
       this.dispatchEvent(new Event('change'));
     });
-    await this.connect();
   }
 
   async reconnect() {
@@ -150,42 +162,46 @@ export class A49Printer extends EventTarget {
       const list = await navigator.bluetooth.getDevices();
       const saved = localStorage.getItem('tp.printerId');
       this.device = list.find((d) => d.id === saved) || list.find((d) => /^(apa49|e49|a49)/i.test(d.name || '')) || null;
-      if (this.device) {
-        this.device.addEventListener('gattserverdisconnected', () => {
-          this.writer = null; this.dispatchEvent(new Event('change'));
-        });
-      }
+      if (this.device) this._watch();
     }
     if (!this.device) throw new Error('No hay impresora guardada. Pulsa «Buscar impresora».');
     await this.connect();
   }
 
   async connect() {
+    this._log('--', `conectando a ${this.device.name || '(sin nombre)'}`);
     const server = await this.device.gatt.connect();
     let services = [];
-    try { services = await server.getPrimaryServices(); } catch (e) { services = []; }
+    try { services = await server.getPrimaryServices(); } catch (e) { this._log('!!', 'servicios: ' + e); }
     const writers = [];
     this.notifiers = [];
+    this.gattInfo = [];
     for (const s of services) {
       let chars = [];
       try { chars = await s.getCharacteristics(); } catch (e) { continue; }
       for (const c of chars) {
+        const pr = Object.entries({ w: c.properties.write, wnr: c.properties.writeWithoutResponse, n: c.properties.notify, i: c.properties.indicate, r: c.properties.read })
+          .filter(([, v]) => v).map(([k]) => k).join(',');
+        this.gattInfo.push(`${s.uuid.slice(4, 8)}/${c.uuid.slice(4, 8)} [${pr}]`);
         if (c.properties.write || c.properties.writeWithoutResponse) writers.push(c);
         if (c.properties.notify || c.properties.indicate) {
           try {
             await c.startNotifications();
-            c.addEventListener('characteristicvaluechanged', (ev) => this._onData(ev.target.value));
+            const tag = c.uuid.slice(4, 8);
+            c.addEventListener('characteristicvaluechanged', (ev) => this._onData(ev.target.value, tag));
             this.notifiers.push(c);
           } catch (e) { /* algunos no dejan suscribirse */ }
         }
       }
     }
-    if (!writers.length) throw new Error('La impresora no ofrece un canal de escritura conocido.');
+    this._log('--', 'GATT: ' + (this.gattInfo.join('; ') || 'nada'));
+    if (!writers.length) throw new Error('La impresora no ofrece un canal de escritura conocido. Mira Ajustes → Diagnóstico.');
     writers.sort((a, b) => {
       const pa = PREFERRED_WRITE.indexOf(a.uuid), pb = PREFERRED_WRITE.indexOf(b.uuid);
       return (pa < 0 ? 99 : pa) - (pb < 0 ? 99 : pb);
     });
     this.writer = writers[0];
+    this._log('--', `escribo en ${this.writer.uuid.slice(4, 8)}`);
     try { localStorage.setItem('tp.printerId', this.device.id); } catch (e) {}
     this.dispatchEvent(new Event('change'));
   }
@@ -196,39 +212,26 @@ export class A49Printer extends EventTarget {
     this.dispatchEvent(new Event('change'));
   }
 
-  _onData(view) {
+  _onData(view, tag = '') {
     const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    this._log('<-', `${tag} ${hex(bytes)}`);
     for (const b of bytes) this.rx.push(b);
-    this._check();
   }
 
-  _check() {
-    for (const w of [...this.waiters]) {
-      const r = Uint8Array.from(this.rx);
-      if (w.match(r)) {
-        this.rx = [];
-        this.waiters.splice(this.waiters.indexOf(w), 1);
-        clearTimeout(w.timer);
-        w.resolve(r);
-      }
+  /** Espera hasta que `done(buffer)` sea cierto o pase el tiempo. Devuelve el buffer. */
+  async _collect(done, timeout) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) {
+      if (done(this.rx)) break;
+      await sleep(25);
     }
-  }
-
-  _wait(match, timeout) {
-    return new Promise((resolve) => {
-      const w = { match, resolve };
-      w.timer = setTimeout(() => {
-        this.waiters.splice(this.waiters.indexOf(w), 1);
-        resolve(null);
-      }, timeout);
-      this.waiters.push(w);
-      this._check();
-    });
+    return Uint8Array.from(this.rx);
   }
 
   async _write(data, onProgress) {
     const c = this.writer;
     const useNoResp = c.properties.writeWithoutResponse;
+    if (data.length <= 32) this._log('->', hex(data)); else this._log('->', `${hex(data.subarray(0, 10))} … (${data.length} bytes)`);
     let off = 0;
     while (off < data.length) {
       const part = data.subarray(off, Math.min(off + this.chunk, data.length));
@@ -238,7 +241,8 @@ export class A49Printer extends EventTarget {
       } catch (e) {
         if (this.chunk > 20 && /size|length|large|GATT/i.test(String(e))) {
           this.chunk = Math.max(20, this.chunk >> 1);
-          continue; // reintenta con trozos más pequeños
+          this._log('!!', `reduzco envío a ${this.chunk} bytes`);
+          continue;
         }
         throw e;
       }
@@ -251,32 +255,55 @@ export class A49Printer extends EventTarget {
   /** Envía un trabajo (lista de pasos). */
   async runJob(steps, onProgress) {
     if (!this.connected) throw new Error('La impresora no está conectada.');
-    this.busy = true;
+    this.busy = true; this.warnings = [];
     try {
       for (const s of steps) {
-        this.rx = [];
-        let waiter = null;
-        if (s.reply === 'ok') waiter = this._wait((r) => r.length >= 2, s.timeout);
-        if (s.reply === 'status') waiter = this._wait((r) => r.length >= 1, s.timeout);
-        if (s.reply === 'final') waiter = this._wait((r) => r.length >= 1 && (isOk(r) || r[0] === 0xaa), s.timeout);
+        await sleep(30);
+        this.rx = []; // descarta respuestas tardías de pasos anteriores
         await this._write(s.data, s.bulk ? (a, b) => onProgress && onProgress(a / b) : null);
-        if (!waiter) continue;
-        const r = await waiter;
-        if (s.reply === 'status') {
-          if (!r) { if (s.required) throw new Error('La impresora no responde. ¿Está encendida y cerca?'); continue; }
-          const problems = describeStatus(r[0]);
-          if (problems.length) throw new Error(problems.join('. ') + '.');
-        } else if (s.reply === 'ok') {
-          if (s.required && !(r && isOk(r))) {
-            throw new Error(r ? `La impresora rechazó «${s.label}».` : `Sin respuesta al paso «${s.label}».`);
+        if (!s.reply) continue;
+        if (s.reply === 'ok') {
+          const r = await this._collect((b) => findOk(b) >= 0, s.timeout);
+          if (findOk(r) < 0) {
+            const msg = `«${s.label}» sin OK (${r.length ? hex(r) : 'sin respuesta'})`;
+            this._log('!!', msg); this.warnings.push(msg);
           }
+        } else if (s.reply === 'status') {
+          let r = await this._collect((b) => b.length >= 1, s.timeout);
+          await sleep(120); r = Uint8Array.from(this.rx);
+          // quita un "OK" que llegue tarde del paso anterior
+          let k = 0;
+          while (k + 1 < r.length && r[k] === 0x4f && r[k + 1] === 0x4b) k += 2;
+          if (k >= r.length) {
+            const msg = `estado ${r.length ? hex(r) : 'sin respuesta'}`;
+            this._log('!!', msg); this.warnings.push(msg);
+            continue;
+          }
+          const problems = describeStatus(r[k]);
+          if (problems.length) throw new Error(problems.join('. ') + '.');
         } else if (s.reply === 'final') {
-          if (!r) throw new Error('La impresora no confirmó el final de la hoja.');
+          const r = await this._collect((b) => findOk(b) >= 0 || b.includes(0xaa), s.timeout);
+          if (!(findOk(r) >= 0 || r.includes(0xaa))) {
+            throw new Error('La impresora no confirmó el final de la hoja. Mira Ajustes → Diagnóstico.');
+          }
         }
       }
     } finally {
       this.busy = false;
     }
+  }
+
+  diagnostics() {
+    return [
+      `TattooPrint · ${new Date().toLocaleString('es-ES')}`,
+      `Navegador: ${navigator.userAgent}`,
+      `Impresora: ${this.name || '(ninguna)'} · conectada: ${this.connected ? 'sí' : 'no'}`,
+      `Canal de escritura: ${this.writer ? this.writer.uuid : '-'}`,
+      `GATT: ${(this.gattInfo || []).join('; ')}`,
+      `Avisos último trabajo: ${this.warnings.join(' | ') || 'ninguno'}`,
+      '--- registro ---',
+      ...this.log.slice(-120),
+    ].join('\n');
   }
 
   async feed(dots = 96) { await this._write(CMD.lineFeed(dots)); }

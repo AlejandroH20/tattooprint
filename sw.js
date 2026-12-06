@@ -1,5 +1,5 @@
 // Funciona sin internet: guarda todos los archivos de la app la primera vez.
-const CACHE = 'tattooprint-v1.0.0';
+const CACHE = 'tattooprint-v1.0.1';
 const FILES = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest', 'AVISOS.txt',
   'js/app.js', 'js/printer.js', 'js/imaging.js', 'js/zlib.js', 'js/pdfexport.js', 'js/db.js',
@@ -12,14 +12,15 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
+// Primero la red (para recibir actualizaciones); si no hay conexión, la copia guardada.
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.origin !== location.origin) return;
   e.respondWith(
-    caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request).then((res) => {
-      if (res.ok && new URL(e.request.url).origin === location.origin) {
-        const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy));
-      }
+    fetch(e.request).then((res) => {
+      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
       return res;
-    }))
+    }).catch(() => caches.match(e.request, { ignoreSearch: true }))
   );
 });

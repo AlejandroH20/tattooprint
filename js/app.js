@@ -7,7 +7,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -881,6 +881,15 @@ $('#btnFind').addEventListener('click', async () => { try { await printer.choose
 $('#btnFindAll').addEventListener('click', async () => { try { await printer.choose(true); toast('Impresora conectada.'); } catch (e) { toast(friendlyBtError(e)); } setChip(); });
 $('#btnDisconnect').addEventListener('click', () => { printer.disconnect(); setChip(); });
 $('#btnFeed').addEventListener('click', async () => { if (await ensureConnected()) { try { await printer.feed(96); } catch (e) { toast(String(e.message || e)); } } });
+$('#btnDiag').addEventListener('click', async () => {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = '<p class="hint">Copia este texto y pásaselo a quien te ayuda con la app.</p><textarea readonly style="width:100%;height:45vh;font:12px monospace;background:#0c0a08;color:#f3ede4;border:1px solid #3a332a;border-radius:10px;padding:8px"></textarea>';
+  const ta = wrap.querySelector('textarea'); ta.value = printer.diagnostics();
+  await modal({ title: 'Diagnóstico', body: wrap, dismissable: true, actions: [
+    { label: 'Cerrar' },
+    { label: 'Copiar', kind: 'primary', onClick: async () => { try { await navigator.clipboard.writeText(ta.value); toast('Copiado.'); } catch (e) { ta.select(); document.execCommand('copy'); toast('Copiado.'); } return false; } },
+  ] });
+});
 $('#btnTest').addEventListener('click', () => printSheets([{ label: 'prueba', make: () => calibrationSheet() }]));
 
 $('#bExport').addEventListener('click', async () => {
@@ -917,6 +926,9 @@ $('#appVersion').textContent = `v${VERSION}`;
 if (!A49Printer.supported()) $('#noBluetooth').hidden = false;
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
+  let reloaded = false;
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded && !printer.busy && state.view === 'home') { reloaded = true; location.reload(); } });
 }
 window.addEventListener('resize', () => {
   if (state.view === 'editor') editorViewer.fit();
