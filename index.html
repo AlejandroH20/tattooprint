@@ -118,6 +118,11 @@
         <button type="button" data-v="borde">Borde con borde</button>
       </div>
       <label class="sl" id="ovRow">Solape <input id="ovMm" type="range" min="5" max="30" step="1"><output></output></label>
+      <h4>Distribución</h4>
+      <div class="seg" id="layoutSeg">
+        <button type="button" data-v="auto">Menos hojas</button>
+        <button type="button" data-v="grid">Cuadrícula regular</button>
+      </div>
       <h4>Orientación de las hojas</h4>
       <div class="seg" id="orientSeg">
         <button type="button" data-v="auto">Automática</button>
@@ -139,11 +144,13 @@
       </div>
       <label class="switch"><input id="axisV" type="checkbox"><span></span>Línea central vertical</label>
       <label class="switch"><input id="axisH" type="checkbox"><span></span>Línea central horizontal</label>
+      <div id="nudgeBox">
       <h4>Mover los cortes</h4>
       <div class="nudge">
         <button type="button" data-nx="-5">←</button><button type="button" data-ny="-5">↑</button>
         <button type="button" data-ny="5">↓</button><button type="button" data-nx="5">→</button>
         <button type="button" data-center class="link">Centrar</button>
+      </div>
       </div>
       <p class="hint">Toca una hoja en la vista para seleccionarla y reimprimir solo esa.</p>
     </div>

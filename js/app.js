@@ -2,12 +2,12 @@ import { A49Printer, buildJob, PRINTER } from './printer.js';
 import {
   newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
   computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
-  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand,
+  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand, tilePairs,
 } from './imaging.js';
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.2.1';
+const VERSION = '1.3.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -347,12 +347,21 @@ function setSlider(sel, v, fmt) {
   o.textContent = i._fmt(+i.value);
 }
 
+/** Distribución de hojas de un diseño; usa la tinta de la vista previa para gastar menos papel. */
+function layoutFor(d) {
+  const pv = getPreview(d, 1600);
+  return computeTiles(designDots(d, settings.calib), d.tiling, { bits: pv.bits, w: pv.canvas.width, h: pv.canvas.height, s: pv.scale });
+}
+
+let hintTimer = null;
 function updateSizeHint() {
   const d = editingDesign(); if (!d) return;
   if (state.editingMultiItem) { $('#sizeHint').textContent = 'Este diseño va en la hoja con varios diseños.'; return; }
-  const g = computeTiles(designDots(d, settings.calib), d.tiling);
-  const n = g.nx * g.ny;
-  $('#sizeHint').textContent = n === 1 ? 'Cabe en una sola hoja.' : `Se repartirá en ${n} hojas (${g.nx} × ${g.ny}).`;
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => {
+    const n = layoutFor(d).used;
+    $('#sizeHint').textContent = n <= 1 ? 'Cabe en una sola hoja.' : `Se imprimirá en ${n} hojas.`;
+  }, 350);
 }
 
 function updateEditorPreview(refit = false) {
@@ -451,6 +460,7 @@ function syncSheetControls() {
   const t = d.tiling;
   $$('#joinSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === t.join));
   $$('#orientSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === t.orientation));
+  $$('#layoutSeg button').forEach((b) => b.classList.toggle('on', b.dataset.v === (t.layout || 'auto')));
   $('#ovRow').hidden = t.join !== 'solape';
   setSlider('#ovMm', t.overlapMm, (v) => `${cm(v)} cm`);
   $('#marks').checked = t.marks;
@@ -465,7 +475,7 @@ function densityLabel(v) { return ['Muy clara', 'Clara', 'Media-clara', 'Media',
 function updateSheets(refit = false) {
   const d = state.design; if (!d) return;
   const dots = designDots(d, settings.calib);
-  const grid = computeTiles(dots, d.tiling);
+  const grid = layoutFor(d);
   const pv = getPreview(d, 1600);
   const s = pv.scale;
   // límites de la cuadrícula
@@ -500,12 +510,9 @@ function updateSheets(refit = false) {
   // solapes
   if (grid.overlap > 0) {
     ctx.fillStyle = 'rgba(224, 82, 58, 0.07)';
-    for (const t of grid.tiles) {
-      if (t.i < grid.nx - 1) ctx.fillRect(ox + (t.x + t.w - grid.overlap) * s, oy + t.y * s, grid.overlap * s, t.h * s);
-      if (t.j < grid.ny - 1) ctx.fillRect(ox + t.x * s, oy + (t.y + t.h - grid.overlap) * s, t.w * s, grid.overlap * s);
-    }
+    for (const p of tilePairs(grid)) if (p.r.w > 2 && p.r.h > 2) ctx.fillRect(ox + p.r.x * s, oy + p.r.y * s, p.r.w * s, p.r.h * s);
   }
-  const fs = Math.max(11, Math.min(20, Math.min(grid.tw, grid.th) * s * 0.05));
+  const fs = Math.max(11, Math.min(20, Math.min(grid.tiles[0].w, grid.tiles[0].h) * s * 0.05));
   for (const t of grid.tiles) {
     const x = ox + t.x * s, y = oy + t.y * s, w = t.w * s, h = t.h * s;
     const sel = state.selected.has(t.label), em = empty.has(t.label);
@@ -547,10 +554,11 @@ function updateSheets(refit = false) {
     }
   }
   sheetLayout = { grid, s, ox, oy, empty, marks: markList };
+  $('#nudgeBox').hidden = grid.kind !== 'grid';
   sheetsViewer.set(c, !refit);
   const n = grid.tiles.length, ne = empty.size;
   const used = settings.skipEmpty ? n - ne : n;
-  $('#sheetsSummary').innerHTML = `<b>${cm(d.widthMm)} × ${cm(d.heightMm)} cm</b> · ${n === 1 ? '1 hoja' : `${n} hojas (${grid.nx} × ${grid.ny})`}${grid.landscape ? ', giradas' : ''}${ne && settings.skipEmpty ? ` · se imprimen ${used}, ${ne} vacía${ne > 1 ? 's' : ''}` : ''}`;
+  $('#sheetsSummary').innerHTML = `<b>${cm(d.widthMm)} × ${cm(d.heightMm)} cm</b> · ${n === 1 ? '1 hoja' : `${n} hojas${grid.kind === 'grid' ? ` (${grid.nx} × ${grid.ny})` : ', distribución optimizada'}`}${grid.tiles.every((t) => t.land) ? ', giradas' : grid.landscape ? ', algunas giradas' : ''}${ne && settings.skipEmpty ? ` · se imprimen ${used}, ${ne} vacía${ne > 1 ? 's' : ''}` : ''}`;
   const selN = [...state.selected].filter((l) => grid.tiles.some((t) => t.label === l)).length;
   $('#printSel').disabled = selN === 0;
   $('#printSel').textContent = selN ? `Imprimir seleccionadas (${selN})` : 'Imprimir seleccionadas';
@@ -571,6 +579,7 @@ function tapSheet(px, py) {
 }
 
 $$('#joinSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.join = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
+$$('#layoutSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.layout = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
 $$('#orientSeg button').forEach((b) => b.addEventListener('click', () => { state.design.tiling.orientation = b.dataset.v; state.selected.clear(); syncSheetControls(); updateSheets(true); }));
 $('#ovMm').addEventListener('input', (e) => { state.design.tiling.overlapMm = +e.target.value; e.target.parentElement.querySelector('output').textContent = `${cm(+e.target.value)} cm`; updateSheets(); });
 $('#marks').addEventListener('change', (e) => { state.design.tiling.marks = e.target.checked; updateSheets(true); });
@@ -584,7 +593,7 @@ $$('.nudge [data-nx], .nudge [data-ny]').forEach((b) => b.addEventListener('clic
   if (b.dataset.nx) t.offsetX = (t.offsetX || 0) + +b.dataset.nx;
   if (b.dataset.ny) t.offsetY = (t.offsetY || 0) + +b.dataset.ny;
   // limitar al margen libre
-  const g = computeTiles(designDots(state.design, settings.calib), t);
+  const g = layoutFor(state.design);
   const lim = (v, slack) => Math.max(-slack / 2 / PRINTER.dotsPerMm, Math.min(slack / 2 / PRINTER.dotsPerMm, v));
   t.offsetX = Math.round(lim(t.offsetX, g.slackX)); t.offsetY = Math.round(lim(t.offsetY, g.slackY));
   if (!g.slackX && b.dataset.nx || !g.slackY && b.dataset.ny) toast('No hay margen libre para mover los cortes en esa dirección.');
@@ -595,7 +604,7 @@ $('#density').addEventListener('input', (e) => { state.density = +e.target.value
 
 function singleJobs(onlySelected) {
   const d = state.design;
-  const grid = computeTiles(designDots(d, settings.calib), d.tiling);
+  const grid = layoutFor(d);
   const tiles = grid.tiles.filter((t) => !onlySelected || state.selected.has(t.label));
   const info = { client: state.meta.client, widthMm: d.widthMm, heightMm: d.heightMm, layer: d.adjust.layer };
   return tiles.map((t) => ({ label: t.label, make: () => composeSheet(d, grid, t, info) }));

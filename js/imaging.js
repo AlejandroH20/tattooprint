@@ -327,41 +327,186 @@ export function autoTrim(src, limit = 245, pad = 4) {
 // --- División en hojas ------------------------------------------------------
 
 /**
- * Calcula la cuadrícula de hojas para un diseño de dots.w × dots.h puntos.
+ * Reparte el diseño en hojas. Prueba varias distribuciones y se queda con la que
+ * necesita menos hojas con dibujo:
+ *  - cuadrícula regular (vertical u horizontal);
+ *  - por filas: cada fila con su orientación y solo con las hojas que tocan tinta;
+ *  - por columnas: lo mismo, girado.
+ * `ink` (opcional) = {bits, w, h, s}: la vista previa procesada, s = píxeles por punto.
  */
-export function computeTiles(dots, tiling) {
+export function computeTiles(dots, tiling, ink) {
   const footer = (tiling.label ?? true) ? FOOTER_DOTS : 0;
   const pw = PRINTER.widthDots, ph = PRINTER.sheetHeightDots - footer;
   const o = tiling.join === 'solape' ? Math.round(tiling.overlapMm * MM) : 0;
-  const grid = (tw, th, landscape) => {
-    const nx = dots.w <= tw ? 1 : Math.ceil((dots.w - o) / (tw - o));
-    const ny = dots.h <= th ? 1 : Math.ceil((dots.h - o) / (th - o));
-    return { nx, ny, tw, th, landscape };
-  };
-  const portrait = grid(pw, ph, false);
-  const landscape = grid(ph, pw, true);
-  let g;
-  if (tiling.orientation === 'vertical') g = portrait;
-  else if (tiling.orientation === 'horizontal') g = landscape;
-  else g = (landscape.nx * landscape.ny < portrait.nx * portrait.ny) ? landscape : portrait;
+  const SIZE = { P: { w: pw, h: ph }, L: { w: ph, h: pw } };
+  const allowed = tiling.orientation === 'vertical' ? ['P'] : tiling.orientation === 'horizontal' ? ['L'] : ['P', 'L'];
+  const inkMap = ink ? makeInkMap(ink, dots) : null;
 
-  const covW = g.nx * g.tw - (g.nx - 1) * o;
-  const covH = g.ny * g.th - (g.ny - 1) * o;
+  const cands = [];
+  for (const k of allowed) cands.push(gridLayout(dots, SIZE[k], k === 'L', o, tiling));
+  if (inkMap && tiling.layout !== 'grid' && inkMap.bbox) {
+    cands.push(stripLayout('rows', dots, SIZE, allowed, o, inkMap));
+    cands.push(stripLayout('cols', dots, SIZE, allowed, o, inkMap));
+  }
+  const score = (c) => (inkMap ? c.tiles.filter((t) => inkMap.has(t.x, t.y, t.w, t.h)).length : c.tiles.length);
+  let best = null, bestN = Infinity;
+  for (const c of cands) {
+    const n = score(c);
+    if (n < bestN) { best = c; bestN = n; } // en empate gana la primera (cuadrícula)
+  }
+  best.tiles.forEach((t, k) => { t.n = k; });
+  return { ...best, overlap: o, footer, dots, used: bestN, landscape: best.tiles.some((t) => t.land) };
+}
+
+function gridLayout(dots, sz, land, o, tiling) {
+  const nx = dots.w <= sz.w ? 1 : Math.ceil((dots.w - o) / (sz.w - o));
+  const ny = dots.h <= sz.h ? 1 : Math.ceil((dots.h - o) / (sz.h - o));
+  const covW = nx * sz.w - (nx - 1) * o, covH = ny * sz.h - (ny - 1) * o;
   const slackX = covW - dots.w, slackY = covH - dots.h;
   const offX = clamp(Math.round((tiling.offsetX || 0) * MM), -slackX / 2, slackX / 2);
   const offY = clamp(Math.round((tiling.offsetY || 0) * MM), -slackY / 2, slackY / 2);
   const startX = -slackX / 2 + offX, startY = -slackY / 2 + offY;
   const tiles = [];
-  for (let j = 0; j < g.ny; j++) {
-    for (let i = 0; i < g.nx; i++) {
-      tiles.push({
-        i, j, label: rowLetter(j) + (i + 1),
-        x: Math.round(startX + i * (g.tw - o)), y: Math.round(startY + j * (g.th - o)),
-        w: g.tw, h: g.th,
-      });
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    tiles.push({ i, j, label: rowLetter(j) + (i + 1), land, x: Math.round(startX + i * (sz.w - o)), y: Math.round(startY + j * (sz.h - o)), w: sz.w, h: sz.h });
+  }
+  return { kind: 'grid', nx, ny, tw: sz.w, th: sz.h, tiles, slackX, slackY };
+}
+
+/** Mapa de tinta a partir de la vista previa, con consultas en puntos de impresión. */
+function makeInkMap(ink, dots) {
+  const { bits, w, h, s } = ink;
+  // integral para consultas rápidas
+  const I = new Int32Array((w + 1) * (h + 1));
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) {
+    let row = 0;
+    for (let x = 0; x < w; x++) {
+      const v = bits[y * w + x];
+      if (v) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      row += v; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + row;
     }
   }
-  return { ...g, overlap: o, footer, tiles, slackX, slackY, dots };
+  const sum = (ax, ay, bx, by) => {
+    ax = Math.max(0, Math.min(w, ax)); bx = Math.max(0, Math.min(w, bx));
+    ay = Math.max(0, Math.min(h, ay)); by = Math.max(0, Math.min(h, by));
+    if (bx <= ax || by <= ay) return 0;
+    return I[by * (w + 1) + bx] - I[ay * (w + 1) + bx] - I[by * (w + 1) + ax] + I[ay * (w + 1) + ax];
+  };
+  const M = 8; // 1 mm de margen alrededor de la tinta
+  return {
+    bbox: x1 < 0 ? null : { x: Math.max(0, x0 / s - M), y: Math.max(0, y0 / s - M), x2: Math.min(dots.w, (x1 + 1) / s + M), y2: Math.min(dots.h, (y1 + 1) / s + M) },
+    has: (x, y, tw, th) => sum(Math.floor(x * s), Math.floor(y * s), Math.ceil((x + tw) * s), Math.ceil((y + th) * s)) > 0,
+    /** Tramos con tinta a lo largo de una franja: axis 'x' recorre columnas de la franja horizontal [a, b). */
+    runs(axis, a, b) {
+      const out = [];
+      if (axis === 'x') {
+        const ya = Math.floor(a * s), yb = Math.ceil(b * s);
+        let start = -1;
+        for (let x = 0; x <= w; x++) {
+          const on = x < w && sum(x, ya, x + 1, yb) > 0;
+          if (on && start < 0) start = x;
+          if (!on && start >= 0) { out.push([Math.max(0, start / s - M), Math.min(dots.w, x / s + M)]); start = -1; }
+        }
+      } else {
+        const xa = Math.floor(a * s), xb = Math.ceil(b * s);
+        let start = -1;
+        for (let y = 0; y <= h; y++) {
+          const on = y < h && sum(xa, y, xb, y + 1) > 0;
+          if (on && start < 0) start = y;
+          if (!on && start >= 0) { out.push([Math.max(0, start / s - M), Math.min(dots.h, y / s + M)]); start = -1; }
+        }
+      }
+      // une tramos que se tocan
+      const merged = [];
+      for (const r of out) { const last = merged[merged.length - 1]; if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else merged.push([...r]); }
+      return merged;
+    },
+  };
+}
+
+/** Cubre tramos 1D con piezas de largo T que se solapan `o` cuando son seguidas. */
+function cover1D(runs, T, o) {
+  const starts = [];
+  let end = -Infinity;
+  for (const [a, b] of runs) {
+    let pos = a;
+    while (end < b) {
+      const start = pos > end ? pos : end - o;
+      starts.push(start); end = start + T; pos = end;
+    }
+  }
+  // centra cada cadena de piezas seguidas sobre su tinta para repartir el margen
+  const chains = [];
+  for (const st of starts) {
+    const c = chains[chains.length - 1];
+    if (c && Math.abs(st - (c.end - o)) < 1) { c.items.push(st); c.end = st + T; } else chains.push({ items: [st], end: st + T });
+  }
+  const out = [];
+  for (const c of chains) {
+    const first = c.items[0], last = c.end;
+    let ra = Infinity, rb = -Infinity;
+    for (const [a, b] of runs) if (b > first && a < last) { ra = Math.min(ra, Math.max(a, first)); rb = Math.max(rb, Math.min(b, last)); }
+    let shift = 0;
+    if (Number.isFinite(ra)) shift = clamp(((ra + rb) - (first + last)) / 2, rb - last, ra - first);
+    for (const st of c.items) out.push(Math.round(st + shift));
+  }
+  return out;
+}
+
+/** Filas (o columnas) seguidas; cada una elige su orientación para usar menos hojas. */
+function stripLayout(mode, dots, SIZE, allowed, o, inkMap) {
+  const rows = mode === 'rows';
+  const bb = inkMap.bbox;
+  const from = rows ? bb.y : bb.x, to = rows ? bb.y2 : bb.x2;
+  const memo = new Map();
+  const solve = (pos) => {
+    if (pos >= to - 1) return { n: 0, plan: [] };
+    const key = Math.round(pos);
+    if (memo.has(key)) return memo.get(key);
+    let best = null;
+    for (const k of allowed) {
+      const sz = SIZE[k];
+      const band = rows ? sz.h : sz.w, along = rows ? sz.w : sz.h;
+      const runs = inkMap.runs(rows ? 'x' : 'y', pos, pos + band);
+      const starts = cover1D(runs, along, o);
+      const rest = solve(pos + band - o);
+      const n = starts.length + rest.n;
+      if (!best || n < best.n) best = { n, plan: [{ k, pos, starts }, ...rest.plan] };
+    }
+    memo.set(key, best);
+    return best;
+  };
+  const plan = solve(from).plan;
+  const tiles = [];
+  let r = 0;
+  for (const strip of plan) {
+    if (!strip.starts.length) continue;
+    const sz = SIZE[strip.k];
+    strip.starts.forEach((st, c) => {
+      const t = rows
+        ? { x: st, y: Math.round(strip.pos), w: sz.w, h: sz.h }
+        : { x: Math.round(strip.pos), y: st, w: sz.w, h: sz.h };
+      tiles.push({ ...t, land: strip.k === 'L', i: rows ? c : r, j: rows ? r : c, label: rows ? rowLetter(r) + (c + 1) : rowLetter(c) + (r + 1) });
+    });
+    r++;
+  }
+  if (!rows) tiles.sort((a, b) => a.label.localeCompare(b.label, 'es', { numeric: true }));
+  return { kind: mode, tiles, slackX: 0, slackY: 0 };
+}
+
+/** Pares de hojas que se pisan o se tocan, con la zona común (en puntos del diseño). */
+export function tilePairs(grid) {
+  if (grid._pairs) return grid._pairs;
+  const D = grid.dots, out = [];
+  const T = grid.tiles;
+  for (let a = 0; a < T.length; a++) for (let b = a + 1; b < T.length; b++) {
+    const A = T[a], B = T[b];
+    const x = Math.max(A.x, B.x, 0), y = Math.max(A.y, B.y, 0);
+    const x2 = Math.min(A.x + A.w, B.x + B.w, D.w), y2 = Math.min(A.y + A.h, B.y + B.h, D.h);
+    if (x2 - x >= -1 && y2 - y >= -1 && (x2 - x > 1 || y2 - y > 1)) out.push({ a: A, b: B, r: { x, y, w: x2 - x, h: y2 - y } });
+  }
+  return (grid._pairs = out);
 }
 
 function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
@@ -436,10 +581,15 @@ export function overlapMarks(d, grid) {
   const o = grid.overlap, D = grid.dots, marks = [];
   if (!o) return (grid._marks = marks);
   const sc = 0.25; // 2 píxeles por mm
-  for (const t of grid.tiles) {
+  {
     const edges = [];
-    if (t.i < grid.nx - 1) edges.push({ key: `v${t.i}-${t.j}`, axis: 'v', x: t.x + t.w - o, y: Math.max(t.y, 0), w: o, h: Math.min(t.y + t.h, D.h) - Math.max(t.y, 0) });
-    if (t.j < grid.ny - 1) edges.push({ key: `h${t.i}-${t.j}`, axis: 'h', x: Math.max(t.x, 0), y: t.y + t.h - o, w: Math.min(t.x + t.w, D.w) - Math.max(t.x, 0), h: o });
+    for (const p of tilePairs(grid)) {
+      const r = p.r;
+      if (r.w < 12 || r.h < 12) continue;                // se tocan pero no se pisan
+      const long = Math.max(r.w, r.h), short = Math.min(r.w, r.h);
+      if (long < short * 2.5 && long < 300) continue;      // esquinas: ya se alinean con las demás
+      edges.push({ key: `${p.a.label}|${p.b.label}`, axis: r.h >= r.w ? 'v' : 'h', ...r, two: long >= 240 });
+    }
     for (const e of edges) {
       if (e.w <= 0 || e.h <= 0) continue;
       const c = renderRegion(d, D, e.x, e.y, e.w, e.h, sc);
@@ -458,7 +608,8 @@ export function overlapMarks(d, grid) {
       const margin = Math.min(Math.round(along * 0.08), 40);
       const manual = (d.tiling.markPos || {});
       let k = 0;
-      for (const [a, b, target] of [[margin, along / 2, along * 0.25], [along / 2, along - margin, along * 0.75]]) {
+      const spans = e.two ? [[margin, along / 2, along * 0.25], [along / 2, along - margin, along * 0.75]] : [[0, along, along / 2]];
+      for (const [a, b, target] of spans) {
         const key = `${e.key}:${k++}`;
         const band = { x: e.x, y: e.y, w: e.w, h: e.h };
         if (manual[key]) {
@@ -493,23 +644,20 @@ export function clampToBand(p, band) {
 
 function addMarks(bits, grid, tile, d) {
   const w = tile.w, h = tile.h, o = grid.overlap;
-  const left = tile.i > 0, right = tile.i < grid.nx - 1, up = tile.j > 0, down = tile.j < grid.ny - 1;
   if (o > 0) {
     for (const m of overlapMarks(d, grid)) {
       const x = m.x - tile.x, y = m.y - tile.y;
       if (x >= -MARK_CLEAR && y >= -MARK_CLEAR && x < w + MARK_CLEAR && y < h + MARK_CLEAR) drawMark(bits, w, h, x, y, m.ink);
     }
-    // muescas cortas en el borde de la hoja donde empieza el solape
-    const tick = 24;
-    const tv = (x) => { for (let y = 0; y < tick; y++) { setPx(bits, w, h, x, y); setPx(bits, w, h, x + 1, y); setPx(bits, w, h, x, h - 1 - y); setPx(bits, w, h, x + 1, h - 1 - y); } };
-    const th = (y) => { for (let x = 0; x < tick; x++) { setPx(bits, w, h, x, y); setPx(bits, w, h, x, y + 1); setPx(bits, w, h, w - 1 - x, y); setPx(bits, w, h, w - 1 - x, y + 1); } };
-    if (right) tv(w - o); if (left) tv(o - 2); if (down) th(h - o); if (up) th(o - 2);
-  } else {
-    // borde con borde: línea de corte fina y punteada en los lados que tocan otra hoja
-    if (right) dashV(bits, w, h, w - 1, 3, 9);
-    if (left) dashV(bits, w, h, 0, 3, 9);
-    if (down) dashH(bits, w, h, h - 1, 3, 9);
-    if (up) dashH(bits, w, h, 0, 3, 9);
+    return;
+  }
+  // borde con borde: línea de corte fina y punteada donde esta hoja toca a otra
+  for (const p of tilePairs(grid)) {
+    if (p.a !== tile && p.b !== tile) continue;
+    const r = p.r;
+    const x0 = r.x - tile.x, y0 = r.y - tile.y;
+    if (r.w <= 2) { const x = x0 <= 1 ? 0 : w - 1; for (let y = Math.max(0, y0); y < Math.min(h, y0 + r.h); y++) if (y % 12 < 3) setPx(bits, w, h, x, y); }
+    else if (r.h <= 2) { const y = y0 <= 1 ? 0 : h - 1; for (let x = Math.max(0, x0); x < Math.min(w, x0 + r.w); x++) if (x % 12 < 3) setPx(bits, w, h, x, y); }
   }
 }
 
@@ -561,14 +709,16 @@ function renderFooter(grid, tile, info) {
   ctx.font = 'bold 26px sans-serif';
   ctx.fillText(tile.label, 8, H / 2 + 2);
   const lw = ctx.measureText(tile.label).width;
-  // mapa de montaje
-  const cell = Math.max(3, Math.min(12, Math.floor((H - 6) / grid.ny), Math.floor(140 / grid.nx)));
-  const mx = 16 + lw, my = (H - cell * grid.ny) / 2;
+  // mapa de montaje: todas las hojas a escala, la actual rellena
+  let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+  for (const t of grid.tiles) { bx0 = Math.min(bx0, t.x); by0 = Math.min(by0, t.y); bx1 = Math.max(bx1, t.x + t.w); by1 = Math.max(by1, t.y + t.h); }
+  const k = Math.min((H - 6) / (by1 - by0), 160 / (bx1 - bx0));
+  const mx = 16 + lw, my = (H - (by1 - by0) * k) / 2;
   ctx.lineWidth = 1.5;
-  for (let j = 0; j < grid.ny; j++) for (let i = 0; i < grid.nx; i++) {
-    const x = mx + i * cell, y = my + j * cell;
-    if (i === tile.i && j === tile.j) ctx.fillRect(x, y, cell, cell);
-    else ctx.strokeRect(x + 0.75, y + 0.75, cell - 1.5, cell - 1.5);
+  for (const t of grid.tiles) {
+    const x = mx + (t.x - bx0) * k, y = my + (t.y - by0) * k, tw = t.w * k, th = t.h * k;
+    if (t === tile) ctx.fillRect(x, y, tw, th);
+    else ctx.strokeRect(x + 0.75, y + 0.75, Math.max(1, tw - 1.5), Math.max(1, th - 1.5));
   }
   const { data } = ctx.getImageData(0, 0, W, H);
   const bits = new Uint8Array(W * H);
@@ -588,7 +738,7 @@ export function composeSheet(d, grid, tile, info) {
   if (grid.tiles.length > 1 && d.tiling.marks) addMarks(bits, grid, tile, d);
   if (d.tiling.axisV || d.tiling.axisH) addAxes(bits, grid, tile, d.tiling);
   let w = tile.w, h = tile.h;
-  if (grid.landscape) { bits = rotateCW(bits, w, h); [w, h] = [h, w]; }
+  if (tile.land) { bits = rotateCW(bits, w, h); [w, h] = [h, w]; }
   // ajustar al ancho de la impresora
   if (w !== PRINTER.widthDots) {
     const nb = new Uint8Array(PRINTER.widthDots * h);
