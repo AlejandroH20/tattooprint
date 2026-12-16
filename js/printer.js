@@ -246,15 +246,18 @@ export class A49Printer extends EventTarget {
 
   async _write(data, onProgress) {
     const c = this.writer;
-    const useNoResp = c.properties.writeWithoutResponse;
+    // Algunos navegadores (Bluefy en iPhone) no tienen las funciones nuevas: se usa writeValue
+    const write = (c.properties.writeWithoutResponse && typeof c.writeValueWithoutResponse === 'function')
+      ? (v) => c.writeValueWithoutResponse(v)
+      : typeof c.writeValueWithResponse === 'function' ? (v) => c.writeValueWithResponse(v) : (v) => c.writeValue(v);
     if (data.length <= 32) this._log('->', hex(data)); else this._log('->', `${hex(data.subarray(0, 10))} … (${data.length} bytes)`);
     let off = 0;
     while (off < data.length) {
       await this._waitResume();
       const part = data.subarray(off, Math.min(off + Math.min(this.chunk, this.maxChunk || 512), data.length));
       try {
-        if (useNoResp) await c.writeValueWithoutResponse(part);
-        else await c.writeValueWithResponse(part);
+        // copia propia del trozo: algunos puentes de iOS no aceptan vistas parciales
+        await write(part.byteOffset === 0 && part.byteLength === part.buffer.byteLength ? part : part.slice());
       } catch (e) {
         if (this.chunk > 20 && /size|length|large|GATT/i.test(String(e))) {
           this.chunk = Math.max(20, this.chunk >> 1);

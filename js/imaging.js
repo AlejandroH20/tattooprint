@@ -59,8 +59,13 @@ export function designDots(d, calib = { x: 1, y: 1 }) {
   };
 }
 
+// En iPhone con iOS 16.0–16.3 existe OffscreenCanvas pero sin dibujo 2D: se comprueba una vez.
+const OFFSCREEN_OK = (() => {
+  try { return typeof OffscreenCanvas !== 'undefined' && !!new OffscreenCanvas(1, 1).getContext('2d'); } catch (e) { return false; }
+})();
+
 export function makeCanvas(w, h) {
-  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+  if (OFFSCREEN_OK) return new OffscreenCanvas(w, h);
   const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
 }
 
@@ -758,33 +763,81 @@ export function composeSheet(d, grid, tile, info) {
 // --- Varios diseños en una hoja ---------------------------------------------
 
 /** Coloca diseños en hojas (estantes). Devuelve [{placements:[{d,x,y,rot,w,h}]}]. */
+export const CAPTION_DOTS = 30; // rótulo de 4 mm bajo un diseño (p. ej. «10 cm»)
+
 export function packDesigns(designs, calib, gapMm = 4) {
   const W = PRINTER.widthDots, H = PRINTER.sheetHeightDots, gap = Math.round(gapMm * MM);
-  const items = designs.map((d) => ({ d, dots: designDots(d, calib) }))
-    .sort((a, b) => Math.max(b.dots.w, b.dots.h) - Math.max(a.dots.w, a.dots.h));
-  const pages = [];
-  let page = null, shelfY = 0, shelfH = 0, x = 0;
-  const newPage = () => { page = { placements: [] }; pages.push(page); shelfY = 0; shelfH = 0; x = 0; };
-  newPage();
-  for (const it of items) {
-    let { w, h } = it.dots;
-    let rot = false;
-    // ponerlo tumbado si es más ancho que alto y cabe mejor así
-    if (w > W || (h < w && h <= W && w > W - x)) { [w, h] = [h, w]; rot = true; }
-    if (w > W || h > H) { [w, h] = [h, w]; rot = !rot; }
-    if (w > W || h > H) { it.tooBig = true; continue; }
-    if (x + w > W) { shelfY += shelfH + gap; x = 0; shelfH = 0; }
-    if (shelfY + h > H) { newPage(); }
-    page.placements.push({ d: it.d, dots: it.dots, x, y: shelfY, w, h, rot });
-    x += w + gap; shelfH = Math.max(shelfH, h);
+  const base = designs.map((d) => ({ d, dots: designDots(d, calib), cap: d.caption ? CAPTION_DOTS : 0 }));
+  // tamaño de cada pieza con su hueco; en giro, el rótulo sigue debajo
+  const dims = (it, rot) => {
+    const w = rot ? it.dots.h : it.dots.w, h = rot ? it.dots.w : it.dots.h;
+    return { w, h, bw: w + gap, bh: h + it.cap + gap };
+  };
+  const fitsSheet = (it) => [false, true].some((r) => { const k = dims(it, r); return k.w <= W && k.h + it.cap <= H; });
+  const tooBig = base.filter((it) => !fitsSheet(it));
+  const ok = base.filter((it) => fitsSheet(it));
+  const orders = [
+    (a, b) => b.dots.w * b.dots.h - a.dots.w * a.dots.h,
+    (a, b) => Math.max(b.dots.w, b.dots.h) - Math.max(a.dots.w, a.dots.h),
+    (a, b) => b.dots.h - a.dots.h,
+    (a, b) => b.dots.w - a.dots.w,
+  ];
+  let best = null;
+  for (const ord of orders) {
+    const pages = maxRectsPack([...ok].sort(ord), W + gap, H + gap, dims);
+    const used = pages.reduce((m, p) => Math.max(m, ...p.placements.map((q) => q.y + q.h + q.cap)), 0);
+    if (!best || pages.length < best.pages.length || (pages.length === best.pages.length && used < best.used)) best = { pages, used };
   }
-  return { pages: pages.filter((p) => p.placements.length), tooBig: items.filter((i) => i.tooBig).map((i) => i.d) };
+  return { pages: best ? best.pages : [], tooBig: tooBig.map((i) => i.d) };
+}
+
+/** Colocación MaxRects (mejor lado corto), con giro de 90°, en tantas hojas como haga falta. */
+function maxRectsPack(items, BW, BH, dims) {
+  const bins = [];
+  const newBin = () => { const b = { free: [{ x: 0, y: 0, w: BW, h: BH }], placements: [] }; bins.push(b); return b; };
+  const tryPlace = (bin, it) => {
+    let best = null;
+    for (const rot of [false, true]) {
+      const k = dims(it, rot);
+      for (const f of bin.free) {
+        if (k.bw <= f.w && k.bh <= f.h) {
+          const ss = Math.min(f.w - k.bw, f.h - k.bh), ls = Math.max(f.w - k.bw, f.h - k.bh);
+          if (!best || ss < best.ss || (ss === best.ss && (ls < best.ls || (ls === best.ls && f.y < best.y)))) best = { ss, ls, x: f.x, y: f.y, rot, k };
+        }
+      }
+    }
+    return best;
+  };
+  const split = (bin, r) => {
+    const out = [];
+    for (const f of bin.free) {
+      if (r.x >= f.x + f.w || r.x + r.w <= f.x || r.y >= f.y + f.h || r.y + r.h <= f.y) { out.push(f); continue; }
+      if (r.x > f.x) out.push({ x: f.x, y: f.y, w: r.x - f.x, h: f.h });
+      if (r.x + r.w < f.x + f.w) out.push({ x: r.x + r.w, y: f.y, w: f.x + f.w - (r.x + r.w), h: f.h });
+      if (r.y > f.y) out.push({ x: f.x, y: f.y, w: f.w, h: r.y - f.y });
+      if (r.y + r.h < f.y + f.h) out.push({ x: f.x, y: r.y + r.h, w: f.w, h: f.y + f.h - (r.y + r.h) });
+    }
+    // quita los que están dentro de otros
+    bin.free = out.filter((a, i) => !out.some((b, j) => j !== i && a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h && (j < i || a.w !== b.w || a.h !== b.h || a.x !== b.x || a.y !== b.y)));
+  };
+  for (const it of items) {
+    let placed = false;
+    for (const bin of bins) {
+      const p = tryPlace(bin, it);
+      if (p) { bin.placements.push({ d: it.d, dots: it.dots, x: p.x, y: p.y, w: p.k.w, h: p.k.h, rot: p.rot, cap: it.cap }); split(bin, { x: p.x, y: p.y, w: p.k.bw, h: p.k.bh }); placed = true; break; }
+    }
+    if (!placed) {
+      const bin = newBin(), p = tryPlace(bin, it);
+      if (p) { bin.placements.push({ d: it.d, dots: it.dots, x: p.x, y: p.y, w: p.k.w, h: p.k.h, rot: p.rot, cap: it.cap }); split(bin, { x: p.x, y: p.y, w: p.k.bw, h: p.k.bh }); }
+    }
+  }
+  return bins.map((b) => ({ placements: b.placements }));
 }
 
 export function composePackedSheet(page) {
   const W = PRINTER.widthDots;
   let H = 0;
-  for (const p of page.placements) H = Math.max(H, p.y + p.h);
+  for (const p of page.placements) H = Math.max(H, p.y + p.h + (p.cap || 0));
   H = Math.min(PRINTER.sheetHeightDots, H + 8);
   const out = new Uint8Array(W * H);
   for (const p of page.placements) {
@@ -795,6 +848,19 @@ export function composePackedSheet(page) {
     for (let y = 0; y < h; y++) {
       const oy = (p.y + y) * W + p.x;
       for (let x = 0; x < w; x++) if (bits[y * w + x]) out[oy + x] = 1;
+    }
+    if (p.cap && p.d.caption) {
+      const c2 = makeCanvas(w, p.cap);
+      const x2 = c2.getContext('2d', { willReadFrequently: true });
+      x2.fillStyle = '#fff'; x2.fillRect(0, 0, w, p.cap);
+      x2.fillStyle = '#000'; x2.font = 'bold 22px sans-serif'; x2.textAlign = 'center'; x2.textBaseline = 'middle';
+      x2.fillText(p.d.caption, w / 2, p.cap / 2 + 1, w);
+      const { data } = x2.getImageData(0, 0, w, p.cap);
+      for (let y = 0; y < p.cap; y++) {
+        const oy = (p.y + h + y) * W + p.x;
+        if (p.y + h + y >= H) break;
+        for (let x = 0; x < w; x++) if (data[(y * w + x) * 4] < 140) out[oy + x] = 1;
+      }
     }
   }
   return { bits: out, width: W, height: H, empty: false };
@@ -837,4 +903,55 @@ export function calibrationSheet() {
   const bits = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) bits[i] = data[i * 4] < 140 ? 1 : 0;
   return { bits, width: W, height: H, empty: false };
+}
+
+
+/**
+ * Plantilla envolvente: deforma el diseño (tal como se ve, con giros y espejos)
+ * para una zona cónica (antebrazo, gemelo…). El ancho del diseño pasa a ser la
+ * vuelta completa menos el hueco de cierre. Medidas en mm.
+ * Devuelve {canvas, widthMm, heightMm}.
+ */
+export function wrapWarp(d, calib, { topMm, bottomMm, heightMm, gapMm = 0 }) {
+  const L1 = Math.max(10, topMm - gapMm), L2 = Math.max(10, bottomMm - gapMm), H = heightMm;
+  // 1) diseño orientado a buena resolución
+  const o = orientedSize(d);
+  const k0 = Math.min(1, 3000 / Math.max(o.w, o.h));
+  const dots = { w: Math.round(o.w * k0), h: Math.round(o.h * k0) };
+  const flat = renderRegion(d, dots, 0, 0, dots.w, dots.h, 1);
+  const sw = flat.width, sh = flat.height;
+  if (Math.abs(L1 - L2) < 1) {
+    return { canvas: flat, widthMm: Math.round(L1 * 10) / 10, heightMm: Math.round(H * 10) / 10 };
+  }
+  const src = flat.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh).data;
+  // 2) sector de corona: el lado corto arriba; si el ancho está abajo, se calcula al revés y se voltea
+  const flip = L1 > L2;
+  const a = Math.min(L1, L2), b = Math.max(L1, L2);
+  const theta = Math.min(Math.PI * 0.9, (b - a) / H); // zonas muy cónicas se limitan
+  const R1 = a / theta, R2 = R1 + H;
+  const half = theta / 2;
+  const Wmm = 2 * R2 * Math.sin(half);
+  const y0 = R1 * Math.cos(half);          // punto más alto: las esquinas del arco corto
+  const Hmm = R2 - y0;                      // punto más bajo: el centro del arco largo
+  const kpx = Math.min(sw / b, 3500 / Math.max(Wmm, Hmm)); // píxeles por mm
+  const OW = Math.max(1, Math.round(Wmm * kpx)), OH = Math.max(1, Math.round(Hmm * kpx));
+  const out = makeCanvas(OW, OH);
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  const img = octx.createImageData(OW, OH);
+  const od = img.data;
+  for (let py = 0; py < OH; py++) {
+    const Y = y0 + (py + 0.5) / kpx;
+    for (let px = 0; px < OW; px++) {
+      const X = (px + 0.5) / kpx - Wmm / 2;
+      const r = Math.hypot(X, Y), phi = Math.atan2(X, Y);
+      const oi = ((flip ? OH - 1 - py : py) * OW + px) * 4;
+      if (r < R1 || r > R2 || phi < -half || phi > half) { od[oi] = od[oi + 1] = od[oi + 2] = 255; od[oi + 3] = 255; continue; }
+      const u = (phi + half) / theta, v = (r - R1) / H;
+      const sx = Math.min(sw - 1, Math.floor(u * sw)), syy = Math.min(sh - 1, Math.floor((flip ? 1 - v : v) * sh));
+      const si = (syy * sw + sx) * 4;
+      od[oi] = src[si]; od[oi + 1] = src[si + 1]; od[oi + 2] = src[si + 2]; od[oi + 3] = 255;
+    }
+  }
+  octx.putImageData(img, 0, 0);
+  return { canvas: out, widthMm: Math.round(Wmm * 10) / 10, heightMm: Math.round(Hmm * 10) / 10 };
 }

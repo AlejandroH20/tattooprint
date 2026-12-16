@@ -2,12 +2,12 @@ import { A49Printer, buildJob, PRINTER } from './printer.js';
 import {
   newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
   computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
-  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand, tilePairs, processCanvas,
+  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand, tilePairs, processCanvas, wrapWarp,
 } from './imaging.js';
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.4.1';
+const VERSION = '1.5.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -197,7 +197,8 @@ function show(view) {
   }
   state.view = view;
   $$('.view').forEach((v) => (v.hidden = v.id !== `view-${view}`));
-  const tab = view === 'multi' ? 'sheets' : view;
+  if (view === 'skin' && !editingDesign()) { toast('Primero abre un diseño.'); return; }
+  const tab = view === 'multi' ? 'sheets' : view === 'skin' ? 'editor' : view;
   $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.view === tab));
   window.scrollTo(0, 0);
   if (view === 'home') renderHome();
@@ -205,6 +206,7 @@ function show(view) {
   if (view === 'sheets') { syncSheetControls(); requestAnimationFrame(() => updateSheets(true)); }
   if (view === 'multi') { requestAnimationFrame(() => renderMulti(true)); }
   if (view === 'settings') syncSettings();
+  if (view === 'skin') requestAnimationFrame(() => skinOpen());
 }
 $$('.tabbar button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
 
@@ -335,6 +337,7 @@ function syncEditorControls() {
   const key = layer === 'completa' ? d.adjust.mode : `${layer}-capa`;
   $$('.sliders .sl[data-modes]').forEach((l) => (l.hidden = !l.dataset.modes.split(' ').includes(key)));
   const multi = !!state.editingMultiItem;
+  $('#wrapBtn').textContent = d._undoWrap ? 'Deshacer envolvente' : 'Envolvente';
   $('#editorBack').hidden = !multi;
   $('#toSheets').hidden = multi;
   updateSizeHint();
@@ -671,7 +674,10 @@ $('#saveDesign').addEventListener('click', () => saveCurrent(true));
 // ---------------------------------------------------------------- impresión
 async function ensureConnected() {
   if (!A49Printer.supported()) {
-    await modal({ title: 'Bluetooth no disponible', body: '<p>Este navegador no puede conectar con la impresora. Abre TattooPrint con Chrome en Android, o usa «Exportar PDF».</p>', actions: [{ label: 'Vale', kind: 'primary' }] });
+    const msg = IS_IOS
+      ? '<p>Safari no puede conectar con la impresora. Instala la app gratuita <b>Bluefy</b> desde la App Store y abre esta misma dirección dentro de Bluefy, o usa «Exportar PDF».</p>'
+      : '<p>Este navegador no puede conectar con la impresora. Abre TattooPrint con Chrome en Android, o usa «Exportar PDF».</p>';
+    await modal({ title: 'Bluetooth no disponible', body: msg, actions: [{ label: 'Vale', kind: 'primary' }] });
     return false;
   }
   if (printer.connected) return true;
@@ -791,7 +797,7 @@ async function askSave() {
 }
 
 function designSettings(d) {
-  return { rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, adjust: { ...d.adjust }, tiling: { ...d.tiling }, name: d.name };
+  return { rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, adjust: { ...d.adjust }, tiling: { ...d.tiling }, name: d.name, caption: d.caption || '', captionAuto: !!d.captionAuto };
 }
 async function sourceBlobOf(d) {
   if (!d._blob) d._blob = await canvasToBlob(d.source, 'image/png');
@@ -930,6 +936,11 @@ function renderPackedPreview(page, scale) {
     ctx.restore();
     ctx.strokeStyle = 'rgba(192,57,43,0.5)'; ctx.setLineDash([6, 4]);
     ctx.strokeRect(p.x * scale + 0.5, p.y * scale + 0.5, p.w * scale - 1, p.h * scale - 1); ctx.setLineDash([]);
+    if (p.cap && p.d.caption) {
+      ctx.fillStyle = '#000'; ctx.font = `bold ${Math.max(9, 22 * scale)}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(p.d.caption, (p.x + p.w / 2) * scale, (p.y + p.h + p.cap / 2) * scale);
+      ctx.textAlign = 'start';
+    }
   }
   return c;
 }
@@ -946,10 +957,15 @@ function renderMulti(refit = false) {
     const inp = mid.querySelector('input');
     inp.addEventListener('change', () => {
       const v = parseFloat(inp.value.replace(',', '.'));
-      if (v > 0) { d.widthMm = v * 10; if (d.lockRatio) d.heightMm = Math.round(d.widthMm * designAspect(d) * 10) / 10; renderMulti(); }
+      if (v > 0) {
+        d.widthMm = v * 10; if (d.lockRatio) d.heightMm = Math.round(d.widthMm * designAspect(d) * 10) / 10;
+        if (d.captionAuto) d.caption = `${cm(d.widthMm)} cm`;
+        renderMulti();
+      }
     });
     const acts = document.createElement('div'); acts.className = 'acts';
-    acts.innerHTML = '<button type="button" data-a="edit">Editar</button><button type="button" data-a="dup">⧉</button><button type="button" data-a="del">✕</button>';
+    acts.innerHTML = '<button type="button" data-a="edit">Editar</button><button type="button" data-a="dup" title="Duplicar">⧉</button><button type="button" data-a="mir" title="Añadir copia en espejo">⇋</button><button type="button" data-a="del" title="Quitar">✕</button>';
+    acts.querySelector('[data-a=mir]').onclick = () => { const c = cloneDesign(d); c.mirrorH = !d.mirrorH; items.splice(idx + 1, 0, c); renderMulti(); };
     acts.querySelector('[data-a=edit]').onclick = () => openMultiItemEditor(d);
     acts.querySelector('[data-a=dup]').onclick = () => {
       const c = newDesign(d.source, {}); Object.assign(c, structuredClone(designSettings(d))); c._blob = d._blob;
@@ -993,6 +1009,267 @@ function openMultiItemEditor(d) {
   $$('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.view === 'editor'));
   syncEditorControls(); requestAnimationFrame(() => updateEditorPreview(true));
 }
+
+
+// ---------------------------------------------------------------- varios tamaños, pareja y envolvente
+function cloneDesign(d) {
+  const c = newDesign(d.source, {});
+  Object.assign(c, structuredClone(designSettings(d)));
+  c.adjust = { ...DEFAULT_ADJUST, ...c.adjust };
+  c._blob = d._blob; c.srcVersion = d.srcVersion || 0;
+  return c;
+}
+
+function goMulti(items) {
+  if (state.mode === 'multi' && state.editingMultiItem) {
+    const i = state.multi.items.indexOf(state.editingMultiItem);
+    state.multi.items.splice(i < 0 ? state.multi.items.length : i, i < 0 ? 0 : 1, ...items);
+  } else {
+    state.mode = 'multi'; state.multi = { items, page: 0 }; state.recordId = null;
+  }
+  state.editingMultiItem = null;
+  show('multi');
+}
+
+const numFmt = (v) => (Math.round(v * 10) / 10).toString().replace('.', ',');
+
+$('#sizesBtn').addEventListener('click', async () => {
+  const d = editingDesign(); if (!d) return;
+  const w = d.widthMm / 10;
+  const def = [w - 2, w, w + 2].filter((v) => v >= 1).map(numFmt).join('; ');
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `<p class="hint">El mismo diseño a varios anchos en una sola hoja, para que el cliente elija en la piel.</p>
+    <label class="field">Anchos en cm, separados por punto y coma<input id="szList" value="${def}" inputmode="text"></label>
+    <label class="switch"><input id="szCap" type="checkbox" checked><span></span>Escribir la medida debajo de cada uno</label>`;
+  const ok = await modal({ title: 'Varios tamaños en una hoja', body: wrap, actions: [{ label: 'Cancelar', value: false }, { label: 'Crear hoja', kind: 'primary', value: true }] });
+  if (!ok) return;
+  const list = $('#szList').value.split(/[;\s]+/).map((x) => parseFloat(x.replace(',', '.'))).filter((v) => v >= 0.5 && v <= 30);
+  if (!list.length) { toast('Escribe al menos una medida, por ejemplo 8; 10; 12'); return; }
+  const cap = $('#szCap').checked;
+  const items = list.map((v) => {
+    const c = cloneDesign(d);
+    c.widthMm = v * 10; c.heightMm = Math.round(c.widthMm * designAspect(c) * 10) / 10; c.lockRatio = true;
+    c.caption = cap ? `${numFmt(v)} cm` : ''; c.captionAuto = cap;
+    return c;
+  });
+  goMulti(items);
+  toast(`${items.length} tamaños en la hoja.`);
+});
+
+$('#pairBtn').addEventListener('click', () => {
+  const d = editingDesign(); if (!d) return;
+  const a = cloneDesign(d), b = cloneDesign(d);
+  b.mirrorH = !d.mirrorH;
+  goMulti([a, b]);
+  toast('Pareja en espejo lista.');
+});
+
+$('#wrapBtn').addEventListener('click', async () => {
+  const d = editingDesign(); if (!d) return;
+  if (d._undoWrap) {
+    Object.assign(d, d._undoWrap); d._undoWrap = null; d.srcVersion = (d.srcVersion || 0) + 1;
+    syncEditorControls(); updateEditorPreview(true); toast('Envolvente deshecha.'); return;
+  }
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `<p class="hint">Para brazaletes y bandas que dan la vuelta entera. Mide el contorno con una cinta en el borde de arriba y en el de abajo del tatuaje. Si son distintos (antebrazo, gemelo), la plantilla se curva para que asiente sin arrugas.</p>
+    <div class="size-row">
+      <label>Contorno arriba<span class="unit-input"><input id="wrTop" type="number" inputmode="decimal" step="0.1"><em>cm</em></span></label>
+      <label>Contorno abajo<span class="unit-input"><input id="wrBot" type="number" inputmode="decimal" step="0.1"><em>cm</em></span></label>
+    </div>
+    <div class="size-row" style="margin-top:10px">
+      <label>Alto del diseño<span class="unit-input"><input id="wrH" type="number" inputmode="decimal" step="0.1" value="${(d.heightMm / 10).toFixed(1)}"><em>cm</em></span></label>
+      <label>Hueco al cerrar<span class="unit-input"><input id="wrGap" type="number" inputmode="decimal" step="1" value="5"><em>mm</em></span></label>
+    </div>
+    <p class="hint">El ancho del diseño se ajusta a la vuelta completa menos el hueco.</p>`;
+  const ok = await modal({ title: 'Plantilla envolvente', body: wrap, actions: [{ label: 'Cancelar', value: false }, { label: 'Aplicar', kind: 'primary', value: true, onClick: () => {
+    const t = parseFloat($('#wrTop').value.replace(',', '.')), b = parseFloat(($('#wrBot').value || $('#wrTop').value).replace(',', '.'));
+    const h = parseFloat($('#wrH').value.replace(',', '.'));
+    if (!(t > 3 && b > 3 && h > 0.5)) { toast('Rellena los contornos y el alto.'); return false; }
+    wrap._v = { topMm: t * 10, bottomMm: b * 10, heightMm: h * 10, gapMm: Math.max(0, parseFloat($('#wrGap').value) || 0) };
+  } }] });
+  if (!ok || !wrap._v) return;
+  busy('Ajustando la plantilla…'); await sleep(30);
+  try {
+    const r = wrapWarp(d, settings.calib, wrap._v);
+    d._undoWrap = { source: d.source, rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, _blob: d._blob, _undoTrim: d._undoTrim };
+    d.source = r.canvas; d.rotation = 0; d.mirrorH = false; d.mirrorV = false;
+    d.widthMm = r.widthMm; d.heightMm = r.heightMm; d.lockRatio = true;
+    d._blob = null; d._undoTrim = null; d.srcVersion = (d.srcVersion || 0) + 1;
+    closeModal(); syncEditorControls(); updateEditorPreview(true);
+    toast(`Plantilla envolvente: ${cm(d.widthMm)} × ${cm(d.heightMm)} cm.`, 3500);
+  } catch (e) { console.error(e); closeModal(); toast('No se pudo ajustar la plantilla.'); }
+});
+
+// ---------------------------------------------------------------- prueba sobre la piel
+const skin = { photo: null, pxPerMm: null, freeMmPx: 1, x: 0, y: 0, rot: 0, mul: 1, mirror: false, alpha: 0.8, refMode: false, refPts: [], pointers: new Map(), stencilKey: '', stencil: null, view: { s: 1, ox: 0, oy: 0 } };
+
+function skinDesign() { return editingDesign(); }
+
+function skinStencil(d) {
+  const pv = getPreview(d, 1400);
+  const key = previewKey(d, 1400);
+  if (skin.stencilKey === key && skin.stencil) return skin.stencil;
+  const c = document.createElement('canvas'); c.width = pv.canvas.width; c.height = pv.canvas.height;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(c.width, c.height);
+  for (let i = 0; i < pv.bits.length; i++) if (pv.bits[i]) { const o = i * 4; img.data[o] = 58; img.data[o + 1] = 36; img.data[o + 2] = 138; img.data[o + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+  skin.stencil = c; skin.stencilKey = key;
+  return c;
+}
+
+function skinOpen() {
+  $('#skinEmpty').hidden = !!skin.photo;
+  setSlider('#skinAlpha', Math.round(skin.alpha * 100), (v) => `${v}%`);
+  $('#skinMirror').classList.toggle('on', skin.mirror);
+  skinResize(); skinDraw();
+}
+
+function skinResize() {
+  const st = $('#skinStage'), c = $('#skinCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.max(1, Math.round(st.clientWidth * dpr)); c.height = Math.max(1, Math.round(st.clientHeight * dpr));
+  if (skin.photo) {
+    const s = Math.min(c.width / skin.photo.width, c.height / skin.photo.height);
+    skin.view = { s, ox: (c.width - skin.photo.width * s) / 2, oy: (c.height - skin.photo.height * s) / 2 };
+  }
+}
+
+function skinSizePx(d) {
+  const mmPx = skin.pxPerMm || skin.freeMmPx;
+  return { w: d.widthMm * skin.mul * mmPx, h: d.heightMm * skin.mul * mmPx };
+}
+
+function skinDraw() {
+  const c = $('#skinCanvas'), ctx = c.getContext('2d');
+  ctx.fillStyle = '#0c0a08'; ctx.fillRect(0, 0, c.width, c.height);
+  const d = skinDesign();
+  if (!skin.photo || !d) { $('#skinBadge').textContent = ''; return; }
+  const { s, ox, oy } = skin.view;
+  ctx.drawImage(skin.photo, ox, oy, skin.photo.width * s, skin.photo.height * s);
+  drawSkinOverlay(ctx, d, s, ox, oy);
+  if (skin.refPts.length) {
+    ctx.strokeStyle = '#ffd400'; ctx.fillStyle = '#ffd400'; ctx.lineWidth = 3 * (window.devicePixelRatio || 1);
+    const pts = skin.refPts.map((p) => [ox + p.x * s, oy + p.y * s]);
+    ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke();
+    for (const [x, y] of pts) { ctx.beginPath(); ctx.arc(x, y, 7 * (window.devicePixelRatio || 1), 0, Math.PI * 2); ctx.fill(); }
+  }
+  const real = skin.pxPerMm ? `${cm(d.widthMm * skin.mul)} × ${cm(d.heightMm * skin.mul)} cm` : 'sin escala: marca la medida de la regla';
+  $('#skinBadge').textContent = skin.refMode ? `Toca los dos extremos de la medida (${skin.refPts.length}/2)` : real;
+  $('#skinUse').disabled = !skin.pxPerMm || Math.abs(skin.mul - 1) < 0.005;
+  $('#skinSave').disabled = false;
+}
+
+function drawSkinOverlay(ctx, d, s, ox, oy) {
+  const st = skinStencil(d), sz = skinSizePx(d);
+  ctx.save();
+  ctx.translate(ox + skin.x * s, oy + skin.y * s);
+  ctx.rotate(skin.rot);
+  if (skin.mirror) ctx.scale(-1, 1);
+  ctx.globalAlpha = skin.alpha;
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.drawImage(st, -sz.w * s / 2, -sz.h * s / 2, sz.w * s, sz.h * s);
+  ctx.restore();
+}
+
+async function skinLoad(file) {
+  if (!file) return;
+  busy('Abriendo foto…');
+  try {
+    let bmp;
+    try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+    catch (e) { bmp = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('No se pudo leer la foto.')); i.src = URL.createObjectURL(file); }); }
+    const k = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    skin.photo = c; skin.pxPerMm = null; skin.refPts = []; skin.refMode = false; skin.rot = 0; skin.mul = 1;
+    skin.x = c.width / 2; skin.y = c.height / 2;
+    const d = skinDesign();
+    skin.freeMmPx = (c.width * 0.45) / Math.max(1, d.widthMm);
+    closeModal(); skinOpen();
+    toast('Marca la medida de la regla para verlo a tamaño real.', 3500);
+  } catch (e) { closeModal(); toast(e.message || 'No se pudo abrir la foto.'); }
+}
+$('#skinCam').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; skinLoad(f); });
+$('#skinFile').addEventListener('change', (e) => { const f = e.target.files[0]; e.target.value = ''; skinLoad(f); });
+$('#skinBtn').addEventListener('click', () => show('skin'));
+$('#skinBack').addEventListener('click', () => {
+  if (state.editingMultiItem) openMultiItemEditor(state.editingMultiItem); else show('editor');
+});
+$('#skinRef').addEventListener('click', () => {
+  if (!skin.photo) { toast('Primero haz o elige una foto.'); return; }
+  skin.refMode = true; skin.refPts = []; skinDraw();
+  toast('Toca un extremo de la medida en la regla y después el otro.', 3500);
+});
+$('#skinRotL').addEventListener('click', () => { skin.rot -= Math.PI / 12; skinDraw(); });
+$('#skinRotR').addEventListener('click', () => { skin.rot += Math.PI / 12; skinDraw(); });
+$('#skinSmaller').addEventListener('click', () => { skin.mul /= 1.05; skinDraw(); });
+$('#skinBigger').addEventListener('click', () => { skin.mul *= 1.05; skinDraw(); });
+$('#skinMirror').addEventListener('click', () => { skin.mirror = !skin.mirror; $('#skinMirror').classList.toggle('on', skin.mirror); skinDraw(); });
+$('#skinAlpha').addEventListener('input', (e) => { skin.alpha = +e.target.value / 100; e.target.parentElement.querySelector('output').textContent = `${e.target.value}%`; skinDraw(); });
+$('#skinUse').addEventListener('click', () => {
+  const d = skinDesign(); if (!d || !skin.pxPerMm) return;
+  d.widthMm = Math.round(d.widthMm * skin.mul * 10) / 10; d.heightMm = Math.round(d.heightMm * skin.mul * 10) / 10;
+  skin.mul = 1;
+  if (d.captionAuto) d.caption = `${cm(d.widthMm)} cm`;
+  skinDraw(); toast(`Tamaño cambiado a ${cm(d.widthMm)} × ${cm(d.heightMm)} cm.`);
+});
+$('#skinSave').addEventListener('click', async () => {
+  const d = skinDesign(); if (!skin.photo || !d) return;
+  const c = document.createElement('canvas'); c.width = skin.photo.width; c.height = skin.photo.height;
+  const ctx = c.getContext('2d'); ctx.drawImage(skin.photo, 0, 0);
+  drawSkinOverlay(ctx, d, 1, 0, 0);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
+  const name = `TattooPrint-prueba-${safeName(state.meta.client || d.name)}.jpg`;
+  const file = new File([blob], name, { type: 'image/jpeg' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+  download(blob, name);
+});
+
+(() => {
+  const st = $('#skinStage');
+  const loc = (e) => { const r = st.getBoundingClientRect(), dpr = window.devicePixelRatio || 1; return { x: (e.clientX - r.left) * dpr, y: (e.clientY - r.top) * dpr }; };
+  const toPhoto = (p) => ({ x: (p.x - skin.view.ox) / skin.view.s, y: (p.y - skin.view.oy) / skin.view.s });
+  st.addEventListener('pointerdown', async (e) => {
+    if (!skin.photo) return;
+    st.setPointerCapture(e.pointerId);
+    const p = loc(e);
+    if (skin.refMode) {
+      skin.refPts.push(toPhoto(p)); skinDraw();
+      if (skin.refPts.length === 2) {
+        const [a, b] = skin.refPts;
+        const dist = Math.hypot(b.x - a.x, b.y - a.y);
+        const wrap = document.createElement('div');
+        wrap.innerHTML = '<label class="field">¿Cuántos centímetros hay entre los dos puntos?<span class="unit-input"><input id="refCm" type="number" inputmode="decimal" step="0.1" value="5"><em>cm</em></span></label>';
+        const ok = await modal({ title: 'Medida de referencia', body: wrap, actions: [{ label: 'Cancelar', value: false }, { label: 'Aceptar', kind: 'primary', value: true, onClick: () => { wrap._v = parseFloat($('#refCm').value.replace(',', '.')); if (!(wrap._v > 0)) return false; } }] });
+        skin.refMode = false;
+        if (ok && dist > 4) { skin.pxPerMm = dist / (wrap._v * 10); skin.mul = 1; toast('Escala lista: el diseño se ve a su tamaño real.'); }
+        else skin.refPts = [];
+        skinDraw();
+      }
+      return;
+    }
+    skin.pointers.set(e.pointerId, p);
+  });
+  st.addEventListener('pointermove', (e) => {
+    if (!skin.pointers.has(e.pointerId)) return;
+    const p = loc(e), prev = skin.pointers.get(e.pointerId);
+    if (skin.pointers.size === 1) {
+      skin.x += (p.x - prev.x) / skin.view.s; skin.y += (p.y - prev.y) / skin.view.s;
+    } else if (skin.pointers.size === 2) {
+      const other = [...skin.pointers.entries()].find(([id]) => id !== e.pointerId)[1];
+      const d0 = Math.hypot(prev.x - other.x, prev.y - other.y), d1 = Math.hypot(p.x - other.x, p.y - other.y);
+      const a0 = Math.atan2(prev.y - other.y, prev.x - other.x), a1 = Math.atan2(p.y - other.y, p.x - other.x);
+      if (d0 > 0) skin.mul *= d1 / d0;
+      skin.rot += a1 - a0;
+      skin.x += (p.x - prev.x) / 2 / skin.view.s; skin.y += (p.y - prev.y) / 2 / skin.view.s;
+    }
+    skin.pointers.set(e.pointerId, p);
+    if (!skin._raf) skin._raf = requestAnimationFrame(() => { skin._raf = 0; skinDraw(); });
+  });
+  const end = (e) => { skin.pointers.delete(e.pointerId); };
+  st.addEventListener('pointerup', end); st.addEventListener('pointercancel', end);
+})();
 
 // ---------------------------------------------------------------- ajustes
 function syncSettings() {
@@ -1071,7 +1348,11 @@ $('#printerChip').addEventListener('click', async () => {
 
 // ---------------------------------------------------------------- arranque
 $('#appVersion').textContent = `v${VERSION}`;
-if (!A49Printer.supported()) $('#noBluetooth').hidden = false;
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (!A49Printer.supported()) {
+  $('#noBluetooth').hidden = false;
+  if (IS_IOS) $('#noBluetooth').innerHTML = 'Safari no puede usar Bluetooth. Para imprimir desde iPhone o iPad, instala la app gratuita <b>Bluefy</b> desde la App Store y abre esta misma dirección dentro de Bluefy. Mientras tanto puedes exportar las hojas en PDF.';
+}
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
   let reloaded = false;
@@ -1079,6 +1360,7 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded && !printer.busy && state.view === 'home') { reloaded = true; location.reload(); } });
 }
 window.addEventListener('resize', () => {
+  if (state.view === 'skin') { skinResize(); skinDraw(); }
   if (state.view === 'editor') editorViewer.fit();
   if (state.view === 'sheets') sheetsViewer.fit();
   if (state.view === 'multi') multiViewer.fit();

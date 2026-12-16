@@ -64,8 +64,19 @@
       <p class="hint" id="sizeHint"></p>
       <div class="btn-row" style="margin-top:10px">
         <button type="button" id="trimInk" class="secondary">Recortar al dibujo</button>
+        <button type="button" id="wrapBtn" class="secondary">Envolvente</button>
       </div>
-      <p class="hint">Quita el borde de papel, sombras o manchas de alrededor según lo que de verdad se va a imprimir. Mantiene la escala.</p>
+      <p class="hint">«Recortar al dibujo» quita el borde de papel, sombras o manchas de alrededor y mantiene la escala. «Envolvente» ajusta brazaletes y bandas a la vuelta del brazo o la pierna.</p>
+    </div>
+    <div class="card">
+      <h3>Antes de imprimir</h3>
+      <div class="btn-col">
+        <button type="button" id="skinBtn" class="secondary">Probar sobre la piel</button>
+        <div class="btn-row">
+          <button type="button" id="sizesBtn" class="secondary">Varios tamaños en una hoja</button>
+          <button type="button" id="pairBtn" class="secondary">Pareja en espejo</button>
+        </div>
+      </div>
     </div>
     <div class="card">
       <h3>Imagen</h3>
@@ -203,6 +214,43 @@
         <div class="btn-row">
           <button type="button" id="mPdf" class="secondary">Exportar PDF</button>
           <button type="button" id="mSave" class="secondary">Guardar</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PRUEBA SOBRE LA PIEL -->
+  <section id="view-skin" class="view" hidden>
+    <div class="skin-stage" id="skinStage">
+      <canvas id="skinCanvas"></canvas>
+      <div class="skin-empty" id="skinEmpty">
+        <p>Haz una foto de la zona del cliente.</p>
+        <p class="hint">Si pones una regla o una cinta métrica junto a la piel, el diseño se verá a su tamaño real.</p>
+      </div>
+      <div class="viewer-badge" id="skinBadge"></div>
+    </div>
+    <div class="card">
+      <div class="btn-row">
+        <label class="primary as-btn"><input id="skinCam" type="file" accept="image/*" capture="environment" hidden>Hacer foto</label>
+        <label class="secondary as-btn"><input id="skinFile" type="file" accept="image/*" hidden>Elegir foto</label>
+      </div>
+      <p class="hint" id="skinHint">Arrastra el diseño con un dedo. Con dos dedos lo giras y cambias de tamaño.</p>
+      <div class="btn-row" style="margin-top:8px">
+        <button type="button" id="skinRef" class="secondary">Marcar medida de la regla</button>
+      </div>
+      <div class="toolbar">
+        <button type="button" id="skinRotL">⟲ 15°</button>
+        <button type="button" id="skinRotR">⟳ 15°</button>
+        <button type="button" id="skinSmaller">−</button>
+        <button type="button" id="skinBigger">＋</button>
+        <button type="button" id="skinMirror" class="toggle">⇋ Espejo</button>
+      </div>
+      <label class="sl">Transparencia <input id="skinAlpha" type="range" min="20" max="100" step="5"><output></output></label>
+      <div class="btn-col">
+        <button type="button" id="skinUse" class="secondary" disabled>Usar este tamaño</button>
+        <div class="btn-row">
+          <button type="button" id="skinSave" class="secondary" disabled>Guardar imagen</button>
+          <button type="button" id="skinBack" class="secondary">Volver al editor</button>
         </div>
       </div>
     </div>
