@@ -8,7 +8,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.7.1';
+const VERSION = '1.7.2';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -344,7 +344,7 @@ let zoneDraft = null, eraseDraft = null, eraseRaf = 0;
 const editorViewer = new Viewer($('#editorViewer'), {
   onTap: (x, y) => editorTap(x, y),
   onDragStart: (x, y) => {
-    if (state.editMode === 'erase') { eraseDraft = [[x, y]]; redrawEditorOverlay(); return true; }
+    if (state.editMode === 'erase' || state.editMode === 'pencil') { eraseDraft = [[x, y]]; redrawEditorOverlay(); return true; }
     if (state.editMode !== 'drawZone') return false;
     zoneDraft = { x0: x, y0: y, x1: x, y1: y }; return true;
   },
@@ -628,8 +628,8 @@ function setEditMode(mode, text) {
   else if (state._prevShowOrig !== undefined) { state.showOrig = state._prevShowOrig; state._prevShowOrig = undefined; }
   $('#editorMode').hidden = !mode;
   $('#editorModeText').textContent = text || '';
-  $('#brushBox').hidden = mode !== 'erase';
-  $('#brushSize').textContent = `${brushMm()} mm`;
+  $('#brushBox').hidden = mode !== 'erase' && mode !== 'pencil';
+  $('#brushSize').textContent = `${String(brushMm()).replace('.', ',')} mm`;
   syncEditorControls(); updateEditorPreview();
 }
 $('#editorModeDone').addEventListener('click', () => { zoneDraft = null; setEditMode(null); });
@@ -675,7 +675,7 @@ async function editorTap(x, y) {
   const d = editingDesign(), base = state._edBase;
   if (!d || !base || !state.editMode) return;
   if (x < 0 || y < 0 || x >= base.width || y >= base.height) return;
-  if (state.editMode === 'erase') { eraseDraft = [[x, y]]; finishErase(); return; }
+  if (state.editMode === 'erase' || state.editMode === 'pencil') { eraseDraft = [[x, y]]; finishErase(); return; }
   if (state.editMode === 'pickColor') {
     const px = base.getContext('2d', { willReadFrequently: true }).getImageData(Math.floor(x), Math.floor(y), 1, 1).data;
     d.adjust.isolate = { r: px[0], g: px[1], b: px[2], tol: d.adjust.isolate ? d.adjust.isolate.tol : 40 };
@@ -693,11 +693,16 @@ async function editorTap(x, y) {
 
 
 // borrador: pinta de blanco en la imagen original lo que se pase con el dedo
-function brushMm() { return settings.brushMm || 4; }
-$('#brushMinus').addEventListener('click', (e) => { e.stopPropagation(); settings.brushMm = Math.max(1, brushMm() - 1); saveSettings(); $('#brushSize').textContent = `${brushMm()} mm`; });
-$('#brushPlus').addEventListener('click', (e) => { e.stopPropagation(); settings.brushMm = Math.min(30, brushMm() + 1); saveSettings(); $('#brushSize').textContent = `${brushMm()} mm`; });
+function brushKey() { return state.editMode === 'pencil' ? 'pencilMm' : 'brushMm'; }
+function brushMm() { return settings[brushKey()] || (state.editMode === 'pencil' ? 1 : 4); }
+$('#brushMinus').addEventListener('click', (e) => { e.stopPropagation(); settings[brushKey()] = Math.max(state.editMode === 'pencil' ? 0.5 : 1, brushMm() - (state.editMode === 'pencil' ? 0.5 : 1)); saveSettings(); $('#brushSize').textContent = `${String(brushMm()).replace('.', ',')} mm`; });
+$('#brushPlus').addEventListener('click', (e) => { e.stopPropagation(); settings[brushKey()] = Math.min(30, brushMm() + (state.editMode === 'pencil' ? 0.5 : 1)); saveSettings(); $('#brushSize').textContent = `${String(brushMm()).replace('.', ',')} mm`; });
 ['pointerdown', 'pointerup'].forEach((t) => $('#editorMode').addEventListener(t, (e) => e.stopPropagation()));
 $('#brushUndo').addEventListener('click', (e) => { e.stopPropagation(); $('#photoUndo').click(); });
+$('#pencilBtn').addEventListener('click', () => {
+  setEditMode('pencil', 'Lápiz: dibuja con el dedo');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
 $('#eraseBtn').addEventListener('click', () => {
   setEditMode('erase', 'Borrador: pasa el dedo');
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -711,7 +716,8 @@ function finishErase() {
   const srcPxPerMm = o.w / d.widthMm;
   const out = document.createElement('canvas'); out.width = d.source.width; out.height = d.source.height;
   const ctx = out.getContext('2d'); ctx.drawImage(d.source, 0, 0);
-  ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const ink = state.editMode === 'pencil' ? '#000' : '#fff';
+  ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   ctx.lineWidth = Math.max(1, brushMm() * srcPxPerMm);
   ctx.beginPath(); src.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
   if (src.length === 1) { ctx.arc(src[0].x, src[0].y, ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); } else ctx.stroke();
@@ -737,7 +743,7 @@ function withZones(c, d) {
     ctx.restore();
   });
   if (eraseDraft && eraseDraft.length) {
-    ctx.save(); ctx.strokeStyle = 'rgba(224,82,58,0.55)'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.save(); ctx.strokeStyle = state.editMode === 'pencil' ? 'rgba(20,20,20,0.85)' : 'rgba(224,82,58,0.55)'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.lineWidth = brushMm() * c.width / d.widthMm;
     ctx.beginPath(); eraseDraft.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
     if (eraseDraft.length === 1) ctx.lineTo(eraseDraft[0][0] + 0.1, eraseDraft[0][1]);
