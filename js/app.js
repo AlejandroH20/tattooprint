@@ -2,12 +2,12 @@ import { A49Printer, buildJob, PRINTER } from './printer.js';
 import {
   newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
   computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
-  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand, tilePairs,
+  DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand, tilePairs, processCanvas,
 } from './imaging.js';
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -338,6 +338,7 @@ function syncEditorControls() {
   $('#editorBack').hidden = !multi;
   $('#toSheets').hidden = multi;
   updateSizeHint();
+  updateTrimButton();
 }
 
 function setSlider(sel, v, fmt) {
@@ -424,6 +425,55 @@ $$('.layer-seg button').forEach((b) => b.addEventListener('click', () => {
 }));
 $('#aInv').addEventListener('change', (e) => { editingDesign().adjust.invert = e.target.checked; updateEditorPreview(); });
 $('#aReset').addEventListener('click', () => { const d = editingDesign(); d.adjust = { ...DEFAULT_ADJUST }; syncEditorControls(); updateEditorPreview(); });
+// Recortar al dibujo: busca la tinta real (tras umbral y limpieza) y corta la imagen original
+async function trimToInk() {
+  const d = editingDesign(); if (!d) return;
+  if (d._undoTrim) { // segundo toque: deshacer
+    const u = d._undoTrim;
+    if ((u.rotation % 180) !== (d.rotation % 180)) [u.widthMm, u.heightMm] = [u.heightMm, u.widthMm];
+    delete u.rotation;
+    Object.assign(d, u); d._undoTrim = null; d.srcVersion = (d.srcVersion || 0) + 1;
+    syncEditorControls(); updateEditorPreview(true); updateTrimButton(); toast('Recorte deshecho.'); return;
+  }
+  busy('Buscando el dibujo…'); await sleep(30);
+  const src = d.source, sw = src.width, sh = src.height;
+  const k = Math.min(1, 1600 / Math.max(sw, sh));
+  const c = makeCanvas(Math.max(1, Math.round(sw * k)), Math.max(1, Math.round(sh * k)));
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  // puntos de impresión por píxel de la imagen original (ejes de la imagen sin girar)
+  const rot = d.rotation % 180 !== 0;
+  const mmX = (rot ? d.heightMm : d.widthMm) / sw, mmY = (rot ? d.widthMm : d.heightMm) / sh;
+  const dotsPerPx = mmX * 8;
+  const bits = processCanvas(c, d.adjust, k / Math.max(1e-6, dotsPerPx)); // píxeles de la muestra por punto
+  const W = c.width, H = c.height;
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (bits[y * W + x]) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  closeModal();
+  if (x1 < 0) { toast('No se ve nada que imprimir con estos ajustes.'); return; }
+  const pad = Math.round(1 / mmX); // 1 mm de margen
+  const sx = Math.max(0, Math.floor(x0 / k) - pad), sy = Math.max(0, Math.floor(y0 / k) - pad);
+  const ex = Math.min(sw, Math.ceil((x1 + 1) / k) + pad), ey = Math.min(sh, Math.ceil((y1 + 1) / k) + pad);
+  const cw = ex - sx, ch = ey - sy;
+  if (cw >= sw - 2 && ch >= sh - 2) { toast('El diseño ya está ajustado al dibujo.'); return; }
+  const out = document.createElement('canvas'); out.width = cw; out.height = ch;
+  out.getContext('2d').drawImage(src, sx, sy, cw, ch, 0, 0, cw, ch);
+  d._undoTrim = { source: src, widthMm: d.widthMm, heightMm: d.heightMm, _blob: d._blob, rotation: d.rotation };
+  const newW = cw * mmX, newH = ch * mmY;
+  d.source = out; d._blob = null; d.srcVersion = (d.srcVersion || 0) + 1;
+  if (rot) { d.widthMm = Math.round(newH * 10) / 10; d.heightMm = Math.round(newW * 10) / 10; }
+  else { d.widthMm = Math.round(newW * 10) / 10; d.heightMm = Math.round(newH * 10) / 10; }
+  syncEditorControls(); updateEditorPreview(true); updateTrimButton();
+  toast(`Recortado a ${cm(d.widthMm)} × ${cm(d.heightMm)} cm, a la misma escala.`, 3500);
+}
+function updateTrimButton() {
+  const d = editingDesign();
+  $('#trimInk').textContent = d && d._undoTrim ? 'Deshacer recorte' : 'Recortar al dibujo';
+}
+$('#trimInk').addEventListener('click', trimToInk);
 $('#toSheets').addEventListener('click', () => show('sheets'));
 $('#editorBack').addEventListener('click', () => { state.editingMultiItem = null; show('multi'); });
 
