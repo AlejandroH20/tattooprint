@@ -47,7 +47,7 @@
         <button type="button" data-zoom="fit" aria-label="Ajustar a pantalla">⤢</button>
       </div>
       <div class="viewer-badge" id="editorBadge"></div>
-      <div class="viewer-mode" id="editorMode" hidden><span id="editorModeText"></span><button type="button" id="editorModeDone">Listo</button></div>
+      <div class="viewer-mode" id="editorMode" hidden><span id="editorModeText"></span><span class="brush" id="brushBox" hidden><button type="button" id="brushMinus" aria-label="Borrador más fino">−</button><b id="brushSize"></b><button type="button" id="brushPlus" aria-label="Borrador más grueso">＋</button><button type="button" id="brushUndo" aria-label="Deshacer el último trazo">↶</button></span><button type="button" id="editorModeDone">Listo</button></div>
     </div>
     <div class="adjbar">
       <div class="adj-target" id="adjTarget" hidden></div>
@@ -91,6 +91,7 @@
         <button type="button" id="bgTapBtn" class="secondary">Tocar para quitar fondo</button>
         <button type="button" id="isoBtn" class="secondary">Aislar un color</button>
       </div>
+      <button type="button" id="eraseBtn" class="secondary" style="width:100%;margin-top:10px">Borrador</button>
       <div id="isoBox" hidden>
         <label class="sl">Parecido del color <input id="isoTol" type="range" min="5" max="120" step="1"><output></output></label>
         <div class="row-between"><span class="hint" id="isoInfo"></span><button type="button" id="isoOff" class="link">Quitar aislado</button></div>

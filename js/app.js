@@ -8,7 +8,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -340,12 +340,19 @@ $('#fileNew').addEventListener('change', async (e) => {
 });
 
 // ---------------------------------------------------------------- editor
-let zoneDraft = null;
+let zoneDraft = null, eraseDraft = null, eraseRaf = 0;
 const editorViewer = new Viewer($('#editorViewer'), {
   onTap: (x, y) => editorTap(x, y),
-  onDragStart: (x, y) => { if (state.editMode !== 'drawZone') return false; zoneDraft = { x0: x, y0: y, x1: x, y1: y }; return true; },
-  onDragMove: (x, y) => { if (!zoneDraft) return; zoneDraft.x1 = x; zoneDraft.y1 = y; redrawEditorOverlay(); },
-  onDragEnd: () => finishZone(),
+  onDragStart: (x, y) => {
+    if (state.editMode === 'erase') { eraseDraft = [[x, y]]; redrawEditorOverlay(); return true; }
+    if (state.editMode !== 'drawZone') return false;
+    zoneDraft = { x0: x, y0: y, x1: x, y1: y }; return true;
+  },
+  onDragMove: (x, y) => {
+    if (eraseDraft) { eraseDraft.push([x, y]); if (!eraseRaf) eraseRaf = requestAnimationFrame(() => { eraseRaf = 0; redrawEditorOverlay(); }); return; }
+    if (!zoneDraft) return; zoneDraft.x1 = x; zoneDraft.y1 = y; redrawEditorOverlay();
+  },
+  onDragEnd: () => { if (eraseDraft) finishErase(); else finishZone(); },
 });
 let previewTimer = null;
 
@@ -621,14 +628,16 @@ function setEditMode(mode, text) {
   else if (state._prevShowOrig !== undefined) { state.showOrig = state._prevShowOrig; state._prevShowOrig = undefined; }
   $('#editorMode').hidden = !mode;
   $('#editorModeText').textContent = text || '';
+  $('#brushBox').hidden = mode !== 'erase';
+  $('#brushSize').textContent = `${brushMm()} mm`;
   syncEditorControls(); updateEditorPreview();
 }
 $('#editorModeDone').addEventListener('click', () => { zoneDraft = null; setEditMode(null); });
 
-function bakeSource(d, canvas) {
+function bakeSource(d, canvas, keep = 6) {
   d._photoUndo = d._photoUndo || [];
   d._photoUndo.push({ source: d.source, _blob: d._blob });
-  if (d._photoUndo.length > 5) d._photoUndo.shift();
+  while (d._photoUndo.length > keep) d._photoUndo.shift();
   d.source = canvas; d._blob = null; d.srcVersion = (d.srcVersion || 0) + 1;
 }
 $('#photoUndo').addEventListener('click', () => {
@@ -654,8 +663,8 @@ $('#bgBtn').addEventListener('click', async () => {
     toast(`Fondo quitado (${Math.round(r.share * 100)} % de la imagen). Si queda algo, usa «Tocar para quitar fondo».`, 4000);
   } catch (e) { console.error(e); closeModal(); toast('No se pudo quitar el fondo.'); }
 });
-$('#bgTapBtn').addEventListener('click', () => setEditMode('tapBg', 'Toca el fondo que quieras quitar. Puedes tocar varias zonas.'));
-$('#isoBtn').addEventListener('click', () => setEditMode('pickColor', 'Toca el color del diseño que quieres sacar como plantilla.'));
+$('#bgTapBtn').addEventListener('click', () => setEditMode('tapBg', 'Toca el fondo que quieras quitar'));
+$('#isoBtn').addEventListener('click', () => setEditMode('pickColor', 'Toca el color que quieres sacar'));
 $('#isoTol').addEventListener('input', (e) => {
   const d = editingDesign(); if (!d || !d.adjust.isolate) return;
   d.adjust.isolate.tol = +e.target.value; e.target.parentElement.querySelector('output').textContent = e.target.value; updateEditorPreview();
@@ -666,6 +675,7 @@ async function editorTap(x, y) {
   const d = editingDesign(), base = state._edBase;
   if (!d || !base || !state.editMode) return;
   if (x < 0 || y < 0 || x >= base.width || y >= base.height) return;
+  if (state.editMode === 'erase') { eraseDraft = [[x, y]]; finishErase(); return; }
   if (state.editMode === 'pickColor') {
     const px = base.getContext('2d', { willReadFrequently: true }).getImageData(Math.floor(x), Math.floor(y), 1, 1).data;
     d.adjust.isolate = { r: px[0], g: px[1], b: px[2], tol: d.adjust.isolate ? d.adjust.isolate.tol : 40 };
@@ -681,10 +691,38 @@ async function editorTap(x, y) {
   }
 }
 
+
+// borrador: pinta de blanco en la imagen original lo que se pase con el dedo
+function brushMm() { return settings.brushMm || 4; }
+$('#brushMinus').addEventListener('click', (e) => { e.stopPropagation(); settings.brushMm = Math.max(1, brushMm() - 1); saveSettings(); $('#brushSize').textContent = `${brushMm()} mm`; });
+$('#brushPlus').addEventListener('click', (e) => { e.stopPropagation(); settings.brushMm = Math.min(30, brushMm() + 1); saveSettings(); $('#brushSize').textContent = `${brushMm()} mm`; });
+['pointerdown', 'pointerup'].forEach((t) => $('#editorMode').addEventListener(t, (e) => e.stopPropagation()));
+$('#brushUndo').addEventListener('click', (e) => { e.stopPropagation(); $('#photoUndo').click(); });
+$('#eraseBtn').addEventListener('click', () => {
+  setEditMode('erase', 'Borrador: pasa el dedo');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
+function finishErase() {
+  const d = editingDesign(), base = state._edBase, pts = eraseDraft; eraseDraft = null;
+  if (!d || !base || !pts || !pts.length) return;
+  // puntos de la vista → píxeles de la imagen fuente
+  const src = pts.map(([x, y]) => designToSource(d, x / base.width, y / base.height));
+  const o = orientedSize(d);
+  const srcPxPerMm = o.w / d.widthMm;
+  const out = document.createElement('canvas'); out.width = d.source.width; out.height = d.source.height;
+  const ctx = out.getContext('2d'); ctx.drawImage(d.source, 0, 0);
+  ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.lineWidth = Math.max(1, brushMm() * srcPxPerMm);
+  ctx.beginPath(); src.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+  if (src.length === 1) { ctx.arc(src[0].x, src[0].y, ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); } else ctx.stroke();
+  bakeSource(d, out, 20);
+  syncEditorControls(); updateEditorPreview();
+}
+
 // zonas: rectángulos u óvalos en coordenadas del diseño (0..1)
 function withZones(c, d) {
   const zones = d.zones || [];
-  if (!zones.length && !zoneDraft) return c;
+  if (!zones.length && !zoneDraft && !eraseDraft) return c;
   const o = document.createElement('canvas'); o.width = c.width; o.height = c.height;
   const ctx = o.getContext('2d'); ctx.drawImage(c, 0, 0);
   const lw = Math.max(2, c.width / 300);
@@ -698,6 +736,13 @@ function withZones(c, d) {
     ctx.setLineDash([]); ctx.fillStyle = '#1f6fb2'; ctx.font = `bold ${lw * 9}px sans-serif`; ctx.fillText(String(i + 1), x + lw * 3, y + lw * 10);
     ctx.restore();
   });
+  if (eraseDraft && eraseDraft.length) {
+    ctx.save(); ctx.strokeStyle = 'rgba(224,82,58,0.55)'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.lineWidth = brushMm() * c.width / d.widthMm;
+    ctx.beginPath(); eraseDraft.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    if (eraseDraft.length === 1) ctx.lineTo(eraseDraft[0][0] + 0.1, eraseDraft[0][1]);
+    ctx.stroke(); ctx.restore();
+  }
   if (zoneDraft) {
     ctx.save(); ctx.strokeStyle = '#1f6fb2'; ctx.lineWidth = lw; ctx.setLineDash([lw * 4, lw * 3]);
     const x = Math.min(zoneDraft.x0, zoneDraft.x1), y = Math.min(zoneDraft.y0, zoneDraft.y1);
@@ -724,7 +769,7 @@ function finishZone() {
   setEditMode(null);
   toast(`Zona ${d.zones.length} creada. Ajústala con la barra de debajo de la imagen.`, 3500);
 }
-$('#zoneAdd').addEventListener('click', () => setEditMode('drawZone', 'Arrastra el dedo sobre la imagen para dibujar la zona.'));
+$('#zoneAdd').addEventListener('click', () => setEditMode('drawZone', 'Arrastra para dibujar la zona'));
 function renderZones() {
   const d = editingDesign(); const list = $('#zoneList'); list.innerHTML = '';
   if (!d) return;

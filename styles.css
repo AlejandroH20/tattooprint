@@ -201,3 +201,12 @@ main { max-width: 760px; margin: 0 auto; padding: 12px 14px 20px; }
 
 /* que los controles no queden tapados por la imagen fija al desplazarse hasta ellos */
 #view-editor .card, #view-editor .card * { scroll-margin-top: calc(40vh + 190px); scroll-margin-bottom: 90px; }
+.viewer-mode .brush { flex: none; display: flex; align-items: center; gap: 4px; }
+.viewer-mode .brush button { padding: 4px 9px; }
+.viewer-mode .brush b { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
+
+/* barra de modo compacta, abajo de la vista */
+.viewer-mode { top: auto; bottom: 8px; left: 30px; right: 8px; padding: 6px 8px; gap: 6px; font-size: 12px; }
+.viewer-mode > span:first-child { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.viewer-mode button { padding: 5px 8px; font-size: 13px; }
+.viewer-mode:not([hidden]) ~ .viewer-badge, .viewer:has(.viewer-mode:not([hidden])) .viewer-badge { display: none; }
