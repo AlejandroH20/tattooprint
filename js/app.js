@@ -7,7 +7,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -446,7 +446,10 @@ async function trimToInk() {
   const rot = d.rotation % 180 !== 0;
   const mmX = (rot ? d.heightMm : d.widthMm) / sw, mmY = (rot ? d.widthMm : d.heightMm) / sh;
   const dotsPerPx = mmX * 8;
-  const bits = processCanvas(c, d.adjust, k / Math.max(1e-6, dotsPerPx)); // píxeles de la muestra por punto
+  // para buscar el borde: sin tramado (el gris del papel se convertiría en puntos) y quitando motas
+  const a = d.adjust;
+  const adj = { ...a, layer: 'completa', mode: a.mode === 'contorno' ? 'contorno' : 'umbral', despeckle: Math.max(1, a.despeckle || 0), thicken: 0 };
+  const bits = processCanvas(c, adj, k / Math.max(1e-6, dotsPerPx)); // píxeles de la muestra por punto
   const W = c.width, H = c.height;
   let x0 = W, y0 = H, x1 = -1, y1 = -1;
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (bits[y * W + x]) {
