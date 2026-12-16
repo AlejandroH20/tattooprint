@@ -7,7 +7,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -106,6 +106,11 @@ class Viewer {
     this.el = el; this.canvas = $('canvas', el); this.onTap = onTap;
     this.onDragStart = onDragStart; this.onDragMove = onDragMove; this.onDragEnd = onDragEnd; this.dragging = false;
     this.s = 1; this.tx = 0; this.ty = 0; this.pointers = new Map();
+    // reglas en cm a lo largo de los bordes (solo en pantalla)
+    this.unit = null; // {mmPerPx, x0, y0}: milímetros por píxel del contenido y origen del diseño
+    this.rulers = ['top', 'left'].map((side) => {
+      const r = document.createElement('canvas'); r.className = `ruler ruler-${side}`; el.append(r); return r;
+    });
     el.addEventListener('pointerdown', (e) => this.down(e));
     el.addEventListener('pointermove', (e) => this.move(e));
     el.addEventListener('pointerup', (e) => this.up(e));
@@ -126,13 +131,54 @@ class Viewer {
     if (!keepView || !same || !this._fitted) this.fit(); else this.apply();
   }
   fit() {
-    const vw = this.el.clientWidth || 300, vh = this.el.clientHeight || 300;
+    const R = this.unit && settings.rulers !== false ? 22 : 0; // espacio de las reglas
+    const vw = (this.el.clientWidth || 300) - R, vh = (this.el.clientHeight || 300) - R;
     const cw = this.canvas.width || 1, ch = this.canvas.height || 1;
     this.s = Math.min(vw / cw, vh / ch) * 0.92;
-    this.tx = (vw - cw * this.s) / 2; this.ty = (vh - ch * this.s) / 2;
+    this.tx = R + (vw - cw * this.s) / 2; this.ty = R + (vh - ch * this.s) / 2;
     this._fitted = true; this.apply();
   }
-  apply() { this.canvas.style.transform = `translate(${this.tx}px, ${this.ty}px) scale(${this.s})`; }
+  apply() { this.canvas.style.transform = `translate(${this.tx}px, ${this.ty}px) scale(${this.s})`; this.drawRulers(); }
+  drawRulers() {
+    const [top, left] = this.rulers, T = 22;
+    const on = !!this.unit && settings.rulers !== false;
+    top.hidden = left.hidden = !on;
+    if (!on) return;
+    const dpr = window.devicePixelRatio || 1, W = this.el.clientWidth, H = this.el.clientHeight;
+    const pxPerMm = this.s / this.unit.mmPerPx; // píxeles de pantalla por mm
+    // paso de las marcas: la menor que deje al menos 5 px entre ellas
+    const steps = [1, 5, 10, 50, 100, 500];
+    const minor = steps.find((st) => st * pxPerMm >= 5) || 500;
+    const major = { 1: 10, 5: 10, 10: 50, 50: 100, 100: 500, 500: 1000 }[minor];
+    const labelEvery = [10, 50, 100, 500, 1000].find((st) => st >= Math.min(major, 10) && st * pxPerMm >= 30) || 1000;
+    const draw = (cv, horiz) => {
+      const len = horiz ? W : H;
+      cv.width = Math.round(len * dpr); cv.height = Math.round(T * dpr);
+      cv.style.width = `${horiz ? len : T}px`; cv.style.height = `${horiz ? T : len}px`;
+      if (!horiz) { cv.width = Math.round(T * dpr); cv.height = Math.round(len * dpr); }
+      const ctx = cv.getContext('2d'); ctx.scale(dpr, dpr);
+      ctx.fillStyle = 'rgba(22,19,15,0.88)'; ctx.fillRect(0, 0, horiz ? len : T, horiz ? T : len);
+      ctx.strokeStyle = '#a99d8c'; ctx.fillStyle = '#e8e0d4'; ctx.lineWidth = 1; ctx.font = '10px system-ui, sans-serif';
+      const origin = (horiz ? this.tx + this.unit.x0 * this.s : this.ty + this.unit.y0 * this.s);
+      const mmStart = Math.floor((T - origin) / pxPerMm / minor) * minor, mmEnd = (len - origin) / pxPerMm;
+      for (let mm = mmStart; mm <= mmEnd; mm += minor) {
+        const p = origin + mm * pxPerMm;
+        if (p < T - 1) continue;
+        const big = mm % major === 0, lab = mm % labelEvery === 0;
+        const k = lab ? 10 : big ? 7 : 4;
+        ctx.beginPath();
+        if (horiz) { ctx.moveTo(p + 0.5, T); ctx.lineTo(p + 0.5, T - k); } else { ctx.moveTo(T, p + 0.5); ctx.lineTo(T - k, p + 0.5); }
+        ctx.stroke();
+        if (lab) {
+          const txt = String(Math.round(mm / 10));
+          if (horiz) ctx.fillText(txt, p + 2, 10);
+          else { ctx.save(); ctx.translate(10, p + 2); ctx.rotate(Math.PI / 2); ctx.fillText(txt, 0, 0); ctx.restore(); }
+        }
+      }
+      if (horiz) { ctx.fillStyle = '#a99d8c'; ctx.fillText('cm', 3, 10); }
+    };
+    draw(top, true); draw(left, false);
+  }
   zoomAt(x, y, f) {
     const ns = Math.min(40, Math.max(0.02, this.s * f));
     f = ns / this.s;
@@ -342,6 +388,7 @@ function syncEditorControls() {
   $('#toSheets').hidden = multi;
   updateSizeHint();
   updateTrimButton();
+  renderAdjBar();
 }
 
 function setSlider(sel, v, fmt) {
@@ -372,12 +419,14 @@ function updateEditorPreview(refit = false) {
   const d = editingDesign(); if (!d) return;
   clearTimeout(previewTimer);
   previewTimer = setTimeout(() => {
-    let c;
+    let c, sc;
     if (state.showOrig) {
       const dots = designDots(d, settings.calib);
-      const s = Math.min(1, 1400 / Math.max(dots.w, dots.h));
-      c = renderRegion(d, dots, 0, 0, dots.w, dots.h, s);
-    } else c = getPreview(d).canvas;
+      sc = Math.min(1, 1400 / Math.max(dots.w, dots.h));
+      c = renderRegion(d, dots, 0, 0, dots.w, dots.h, sc);
+    } else { const pv = getPreview(d); c = pv.canvas; sc = pv.scale; }
+    // píxeles de la vista previa por punto → mm por píxel (con la calibración, 1 punto = 1/8 mm)
+    editorViewer.unit = { mmPerPx: 1 / (sc * PRINTER.dotsPerMm * settings.calib.x), x0: 0, y0: 0 };
     editorViewer.set(c, !refit);
     $('#editorBadge').textContent = `${cm(d.widthMm)} × ${cm(d.heightMm)} cm`;
   }, refit ? 0 : 120);
@@ -482,6 +531,54 @@ function updateTrimButton() {
 $('#trimInk').addEventListener('click', trimToInk);
 $('#toSheets').addEventListener('click', () => show('sheets'));
 $('#editorBack').addEventListener('click', () => { state.editingMultiItem = null; show('multi'); });
+
+
+// ---------------------------------------------------------------- barra de ajustes bajo la imagen
+const ADJ = {
+  threshold: { label: 'Umbral', min: 20, max: 240, step: 1 },
+  edgeSens: { label: 'Sensibilidad', min: 1, max: 100, step: 1 },
+  lineWidth: { label: 'Grosor de línea', min: 1, max: 8, step: 1, fmt: (v) => `${(v / 8).toFixed(2).replace('.', ',')} mm` },
+  lineThr: { label: 'Umbral de línea', min: 20, max: 200, step: 1 },
+  shade: { label: 'Límite de sombra', min: 120, max: 250, step: 1 },
+  brightness: { label: 'Brillo', min: -100, max: 100, step: 1 },
+  contrast: { label: 'Contraste', min: -100, max: 100, step: 1 },
+  despeckle: { label: 'Puntos sueltos', min: 0, max: 6, step: 1, fmt: (v) => (v ? `${cm(v * 5)} mm` : 'No') },
+  thicken: { label: 'Engordar', min: 0, max: 4, step: 1, fmt: (v) => (v ? `+${cm(v * 1.25)} mm` : 'No') },
+};
+function adjKeys(d) {
+  const a = d.adjust, layer = a.layer || 'completa', keys = [];
+  if (layer === 'completa' && a.mode !== 'contorno') keys.push('threshold');
+  if (layer === 'completa' && a.mode === 'contorno') keys.push('edgeSens', 'lineWidth');
+  if (layer !== 'completa') keys.push('lineThr');
+  if (layer === 'sombras') keys.push('shade', 'lineWidth');
+  keys.push('brightness', 'contrast', 'despeckle', 'thicken');
+  return keys;
+}
+function renderAdjBar() {
+  const d = editingDesign(); if (!d) return;
+  const keys = adjKeys(d);
+  if (!keys.includes(state.adjSel)) state.adjSel = keys[0];
+  const chips = $('#adjChips'); chips.innerHTML = '';
+  for (const k of keys) {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = ADJ[k].label;
+    b.classList.toggle('on', k === state.adjSel);
+    b.onclick = () => { state.adjSel = k; renderAdjBar(); };
+    chips.append(b);
+  }
+  const c = ADJ[state.adjSel], r = $('#adjRange');
+  r.min = c.min; r.max = c.max; r.step = c.step; r.value = d.adjust[state.adjSel];
+  $('#adjOut').textContent = (c.fmt || String)(+r.value);
+}
+function setAdj(v) {
+  const d = editingDesign(); if (!d) return;
+  const c = ADJ[state.adjSel];
+  v = Math.max(c.min, Math.min(c.max, v));
+  d.adjust[state.adjSel] = v; $('#adjRange').value = v; $('#adjOut').textContent = (c.fmt || String)(v);
+  updateEditorPreview();
+}
+$('#adjRange').addEventListener('input', (e) => setAdj(+e.target.value));
+$('#adjMinus').addEventListener('click', () => setAdj(+$('#adjRange').value - ADJ[state.adjSel].step));
+$('#adjPlus').addEventListener('click', () => setAdj(+$('#adjRange').value + ADJ[state.adjSel].step));
 
 // ---------------------------------------------------------------- hojas
 let dragMark = null, dragRaf = 0;
@@ -611,6 +708,7 @@ function updateSheets(refit = false) {
   }
   sheetLayout = { grid, s, ox, oy, empty, marks: markList };
   $('#nudgeBox').hidden = grid.kind !== 'grid';
+  sheetsViewer.unit = { mmPerPx: 1 / (s * PRINTER.dotsPerMm * settings.calib.x), x0: ox, y0: oy };
   sheetsViewer.set(c, !refit);
   const n = grid.tiles.length, ne = empty.size;
   const used = settings.skipEmpty ? n - ne : n;
@@ -981,6 +1079,7 @@ function renderMulti(refit = false) {
   $('#multiPager').hidden = pages.length <= 1;
   $('#mPage').textContent = `Hoja ${state.multi.page + 1} de ${pages.length}`;
   const page = pages[state.multi.page] || { placements: [] };
+  multiViewer.unit = { mmPerPx: 1 / (0.4 * PRINTER.dotsPerMm * settings.calib.x), x0: 0, y0: 0 };
   multiViewer.set(renderPackedPreview(page, 0.4), !refit);
   $('#multiBadge').textContent = items.length ? `${items.length} diseño${items.length === 1 ? '' : 's'} · ${pages.length} hoja${pages.length === 1 ? '' : 's'}${tooBig.length ? ` · ${tooBig.length} no cabe${tooBig.length > 1 ? 'n' : ''}` : ''}` : 'Añade diseños abajo';
   $('#mPrint').textContent = pages.length > 1 ? `Imprimir ${pages.length} hojas` : 'Imprimir';

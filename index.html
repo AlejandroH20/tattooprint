@@ -39,6 +39,7 @@
 
   <!-- EDITOR -->
   <section id="view-editor" class="view" hidden>
+    <div class="editor-top">
     <div class="viewer" id="editorViewer"><canvas></canvas>
       <div class="viewer-tools">
         <button type="button" data-zoom="in" aria-label="Acercar">＋</button>
@@ -46,6 +47,16 @@
         <button type="button" data-zoom="fit" aria-label="Ajustar a pantalla">⤢</button>
       </div>
       <div class="viewer-badge" id="editorBadge"></div>
+    </div>
+    <div class="adjbar">
+      <div class="adj-chips" id="adjChips"></div>
+      <div class="adj-row">
+        <button type="button" class="adj-step" id="adjMinus" aria-label="Menos">−</button>
+        <input type="range" id="adjRange">
+        <button type="button" class="adj-step" id="adjPlus" aria-label="Más">＋</button>
+        <output id="adjOut"></output>
+      </div>
+    </div>
     </div>
     <div class="toolbar">
       <button type="button" id="rotL" title="Girar 90° a la izquierda">⟲ 90°</button>
@@ -93,7 +104,7 @@
         <button type="button" data-v="contorno">Contorno</button>
         <button type="button" data-v="tramado">Sombras</button>
       </div>
-      <div class="sliders">
+      <div class="sliders" hidden>
         <label class="sl" data-modes="lineas-capa sombras-capa">Umbral de línea <input id="aLineThr" type="range" min="20" max="200"><output></output></label>
         <label class="sl" data-modes="umbral tramado">Umbral <input id="aThr" type="range" min="20" max="240"><output></output></label>
         <label class="sl" data-modes="sombras-capa">Límite de sombra <input id="aShade" type="range" min="120" max="250"><output></output></label>
@@ -102,9 +113,11 @@
         <label class="sl">Brillo <input id="aBri" type="range" min="-100" max="100"><output></output></label>
         <label class="sl">Contraste <input id="aCon" type="range" min="-100" max="100"><output></output></label>
       </div>
-      <h4>Limpieza</h4>
+      <div hidden>
       <label class="sl">Quitar puntos sueltos <input id="aSpeck" type="range" min="0" max="6" step="1"><output></output></label>
       <label class="sl">Engordar líneas <input id="aThick" type="range" min="0" max="4" step="1"><output></output></label>
+      </div>
+      <p class="hint">Los ajustes de umbral, brillo, contraste y limpieza están justo debajo de la imagen.</p>
       <div class="row-between">
         <label class="switch"><input id="aInv" type="checkbox"><span></span>Invertir colores</label>
         <button type="button" id="aReset" class="link">Restablecer</button>
