@@ -8,7 +8,7 @@ import {
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.7.2';
+const VERSION = '1.7.3';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -349,7 +349,12 @@ const editorViewer = new Viewer($('#editorViewer'), {
     zoneDraft = { x0: x, y0: y, x1: x, y1: y }; return true;
   },
   onDragMove: (x, y) => {
-    if (eraseDraft) { eraseDraft.push([x, y]); if (!eraseRaf) eraseRaf = requestAnimationFrame(() => { eraseRaf = 0; redrawEditorOverlay(); }); return; }
+    if (eraseDraft) {
+      // estabilizador: el trazo sigue al dedo con un poco de retraso, así sale más fluido
+      const k = [1, 0.5, 0.3, 0.18][flowLevel()];
+      const [lx, ly] = eraseDraft[eraseDraft.length - 1];
+      eraseDraft.push([lx + (x - lx) * k, ly + (y - ly) * k]); eraseDraft._end = [x, y];
+      if (!eraseRaf) eraseRaf = requestAnimationFrame(() => { eraseRaf = 0; redrawEditorOverlay(); }); return; }
     if (!zoneDraft) return; zoneDraft.x1 = x; zoneDraft.y1 = y; redrawEditorOverlay();
   },
   onDragEnd: () => { if (eraseDraft) finishErase(); else finishZone(); },
@@ -629,6 +634,7 @@ function setEditMode(mode, text) {
   $('#editorMode').hidden = !mode;
   $('#editorModeText').textContent = text || '';
   $('#brushBox').hidden = mode !== 'erase' && mode !== 'pencil';
+  if (typeof updateFlowBtn === 'function') updateFlowBtn();
   $('#brushSize').textContent = `${String(brushMm()).replace('.', ',')} mm`;
   syncEditorControls(); updateEditorPreview();
 }
@@ -692,6 +698,41 @@ async function editorTap(x, y) {
 }
 
 
+
+// suavizado del trazo (flow): 0 = sin suavizar … 3 = muy suave
+function flowLevel() { return settings.flow ?? 2; }
+const FLOW_NAMES = ['Flow: no', 'Flow: bajo', 'Flow: medio', 'Flow: alto'];
+function updateFlowBtn() { $('#brushFlow').textContent = FLOW_NAMES[flowLevel()]; }
+$('#brushFlow').addEventListener('click', (e) => { e.stopPropagation(); settings.flow = (flowLevel() + 1) % 4; saveSettings(); updateFlowBtn(); });
+/** Redondea una polilínea (Chaikin), más veces cuanto más flow. */
+function smoothPoints(pts) {
+  let p = pts.slice();
+  // quita puntos casi repetidos
+  p = p.filter((q, i) => i === 0 || Math.hypot(q[0] - p[i - 1][0], q[1] - p[i - 1][1]) > 0.4 || i === p.length - 1);
+  const it = [0, 1, 2, 3][flowLevel()];
+  for (let n = 0; n < it && p.length > 2; n++) {
+    const out = [p[0]];
+    for (let i = 0; i < p.length - 1; i++) {
+      const [ax, ay] = p[i], [bx, by] = p[i + 1];
+      out.push([ax * 0.75 + bx * 0.25, ay * 0.75 + by * 0.25], [ax * 0.25 + bx * 0.75, ay * 0.25 + by * 0.75]);
+    }
+    out.push(p[p.length - 1]);
+    p = out;
+  }
+  return p;
+}
+/** Traza la línea con curvas que pasan por los puntos medios: sin esquinas. */
+function smoothPath(ctx, p) {
+  if (!p.length) return;
+  ctx.moveTo(p[0][0], p[0][1]);
+  if (p.length < 3) { for (let i = 1; i < p.length; i++) ctx.lineTo(p[i][0], p[i][1]); return; }
+  for (let i = 1; i < p.length - 1; i++) {
+    const mx = (p[i][0] + p[i + 1][0]) / 2, my = (p[i][1] + p[i + 1][1]) / 2;
+    ctx.quadraticCurveTo(p[i][0], p[i][1], mx, my);
+  }
+  const l = p[p.length - 1]; ctx.lineTo(l[0], l[1]);
+}
+
 // borrador: pinta de blanco en la imagen original lo que se pase con el dedo
 function brushKey() { return state.editMode === 'pencil' ? 'pencilMm' : 'brushMm'; }
 function brushMm() { return settings[brushKey()] || (state.editMode === 'pencil' ? 1 : 4); }
@@ -700,16 +741,18 @@ $('#brushPlus').addEventListener('click', (e) => { e.stopPropagation(); settings
 ['pointerdown', 'pointerup'].forEach((t) => $('#editorMode').addEventListener(t, (e) => e.stopPropagation()));
 $('#brushUndo').addEventListener('click', (e) => { e.stopPropagation(); $('#photoUndo').click(); });
 $('#pencilBtn').addEventListener('click', () => {
-  setEditMode('pencil', 'Lápiz: dibuja con el dedo');
+  setEditMode('pencil', 'Lápiz');
   window.scrollTo({ top: 0, behavior: 'smooth' });
 });
 $('#eraseBtn').addEventListener('click', () => {
-  setEditMode('erase', 'Borrador: pasa el dedo');
+  setEditMode('erase', 'Borrador');
   window.scrollTo({ top: 0, behavior: 'smooth' });
 });
 function finishErase() {
-  const d = editingDesign(), base = state._edBase, pts = eraseDraft; eraseDraft = null;
-  if (!d || !base || !pts || !pts.length) return;
+  const d = editingDesign(), base = state._edBase, raw = eraseDraft; eraseDraft = null;
+  if (!d || !base || !raw || !raw.length) return;
+  if (raw._end) raw.push(raw._end); // el trazo termina donde levantaste el dedo
+  const pts = smoothPoints(raw);
   // puntos de la vista → píxeles de la imagen fuente
   const src = pts.map(([x, y]) => designToSource(d, x / base.width, y / base.height));
   const o = orientedSize(d);
@@ -719,7 +762,7 @@ function finishErase() {
   const ink = state.editMode === 'pencil' ? '#000' : '#fff';
   ctx.strokeStyle = ink; ctx.fillStyle = ink; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   ctx.lineWidth = Math.max(1, brushMm() * srcPxPerMm);
-  ctx.beginPath(); src.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+  ctx.beginPath(); smoothPath(ctx, src.map((p) => [p.x, p.y]));
   if (src.length === 1) { ctx.arc(src[0].x, src[0].y, ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); } else ctx.stroke();
   bakeSource(d, out, 20);
   syncEditorControls(); updateEditorPreview();
@@ -745,7 +788,7 @@ function withZones(c, d) {
   if (eraseDraft && eraseDraft.length) {
     ctx.save(); ctx.strokeStyle = state.editMode === 'pencil' ? 'rgba(20,20,20,0.85)' : 'rgba(224,82,58,0.55)'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.lineWidth = brushMm() * c.width / d.widthMm;
-    ctx.beginPath(); eraseDraft.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.beginPath(); smoothPath(ctx, smoothPoints(eraseDraft));
     if (eraseDraft.length === 1) ctx.lineTo(eraseDraft[0][0] + 0.1, eraseDraft[0][1]);
     ctx.stroke(); ctx.restore();
   }
