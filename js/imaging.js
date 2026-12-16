@@ -104,9 +104,11 @@ function toGray(canvas, adj) {
   const g = new Float32Array(n);
   const c = 1 + adj.contrast / 100;
   const b = adj.brightness * 1.28;
+  const iso = adj.isolate || null; // aislar un color: lo demás queda en blanco
   for (let i = 0, p = 0; i < n; i++, p += 4) {
     const a = data[p + 3] / 255;
     let v = (0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]) * a + 255 * (1 - a);
+    if (iso && (a < 0.5 || Math.abs(data[p] - iso.r) + Math.abs(data[p + 1] - iso.g) + Math.abs(data[p + 2] - iso.b) > iso.tol * 3)) { g[i] = 255; continue; }
     v = (v - 128) * c + 128 + b;
     if (adj.invert) v = 255 - v;
     g[i] = v < 0 ? 0 : v > 255 ? 255 : v;
@@ -302,7 +304,7 @@ export function renderPreview(d, calib, maxPx = 1400) {
   const dots = designDots(d, calib);
   const scale = Math.min(1, maxPx / Math.max(dots.w, dots.h));
   const c = renderRegion(d, dots, 0, 0, dots.w, dots.h, scale);
-  const bits = processCanvas(c, d.adjust, scale);
+  const bits = processDesign(d, c, { rx: 0, ry: 0, scale, dots });
   return { canvas: bitsToCanvas(bits, c.width, c.height), bits, scale, dots };
 }
 
@@ -525,7 +527,7 @@ export function rowLetter(j) {
 export function renderTileBits(d, grid, tile) {
   const PAD = (d.adjust.despeckle > 0 || d.adjust.layer === 'sombras') ? 40 : 6;
   const c = renderRegion(d, grid.dots, tile.x - PAD, tile.y - PAD, tile.w + 2 * PAD, tile.h + 2 * PAD, 1);
-  const full = processCanvas(c, d.adjust, 1);
+  const full = processDesign(d, c, { rx: tile.x - PAD, ry: tile.y - PAD, scale: 1, dots: grid.dots });
   const fw = c.width;
   const bits = new Uint8Array(tile.w * tile.h);
   for (let y = 0; y < tile.h; y++) {
@@ -598,7 +600,7 @@ export function overlapMarks(d, grid) {
     for (const e of edges) {
       if (e.w <= 0 || e.h <= 0) continue;
       const c = renderRegion(d, D, e.x, e.y, e.w, e.h, sc);
-      const ink = processCanvas(c, d.adjust, sc);
+      const ink = processDesign(d, c, { rx: e.x, ry: e.y, scale: sc, dots: D });
       const W = c.width, H = c.height;
       // integral de tinta
       const I = new Int32Array((W + 1) * (H + 1));
@@ -842,7 +844,7 @@ export function composePackedSheet(page) {
   const out = new Uint8Array(W * H);
   for (const p of page.placements) {
     const c = renderRegion(p.d, p.dots, 0, 0, p.dots.w, p.dots.h, 1);
-    let bits = processCanvas(c, p.d.adjust, 1);
+    let bits = processDesign(p.d, c, { rx: 0, ry: 0, scale: 1, dots: p.dots });
     let w = p.dots.w, h = p.dots.h;
     if (p.rot) { bits = rotateCW(bits, w, h); [w, h] = [h, w]; }
     for (let y = 0; y < h; y++) {
@@ -954,4 +956,177 @@ export function wrapWarp(d, calib, { topMm, bottomMm, heightMm, gapMm = 0 }) {
   }
   octx.putImageData(img, 0, 0);
   return { canvas: out, widthMm: Math.round(Wmm * 10) / 10, heightMm: Math.round(Hmm * 10) / 10 };
+}
+
+
+// ---------------------------------------------------------------- zonas con ajustes propios
+/**
+ * Procesa una zona ya dibujada del diseño (lienzo de renderRegion) aplicando las
+ * zonas de `d.zones` con sus propios ajustes. region = {rx, ry, scale, dots}.
+ */
+export function processDesign(d, canvas, region) {
+  const base = processCanvas(canvas, d.adjust, region.scale);
+  const zones = d.zones || [];
+  if (!zones.length) return base;
+  const W = canvas.width, H = canvas.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  for (const z of zones) {
+    // rectángulo de la zona en píxeles de este lienzo
+    const zx = (z.u * region.dots.w - region.rx) * region.scale, zy = (z.v * region.dots.h - region.ry) * region.scale;
+    const zw = z.w * region.dots.w * region.scale, zh = z.h * region.dots.h * region.scale;
+    const M = 4;
+    const x0 = Math.max(0, Math.floor(zx) - M), y0 = Math.max(0, Math.floor(zy) - M);
+    const x1 = Math.min(W, Math.ceil(zx + zw) + M), y1 = Math.min(H, Math.ceil(zy + zh) + M);
+    if (x1 <= x0 || y1 <= y0) continue;
+    let sub = null;
+    if (!z.erase) {
+      const sc = makeCanvas(x1 - x0, y1 - y0);
+      sc.getContext('2d').putImageData(ctx.getImageData(x0, y0, x1 - x0, y1 - y0), 0, 0);
+      sub = processCanvas(sc, { ...d.adjust, ...(z.adjust || {}) }, region.scale);
+    }
+    const cx = zx + zw / 2, cy = zy + zh / 2, rx = zw / 2, ry = zh / 2;
+    for (let y = Math.max(0, Math.floor(zy)); y < Math.min(H, Math.ceil(zy + zh)); y++) {
+      for (let x = Math.max(0, Math.floor(zx)); x < Math.min(W, Math.ceil(zx + zw)); x++) {
+        if (z.shape === 'oval') { const dx = (x + 0.5 - cx) / rx, dy = (y + 0.5 - cy) / ry; if (dx * dx + dy * dy > 1) continue; }
+        base[y * W + x] = z.erase ? 0 : sub[(y - y0) * (x1 - x0) + (x - x0)];
+      }
+    }
+  }
+  return base;
+}
+
+/** De coordenadas del diseño (0..1, tal como se ve) a píxeles de la imagen fuente. */
+export function designToSource(d, u, v) {
+  const o = orientedSize(d);
+  let ox = u * o.w, oy = v * o.h;
+  if (d.mirrorH) ox = o.w - ox;
+  if (d.mirrorV) oy = o.h - oy;
+  const r = ((d.rotation % 360) + 360) % 360;
+  if (r === 90) return { x: oy, y: o.w - ox };
+  if (r === 180) return { x: o.w - ox, y: o.h - oy };
+  if (r === 270) return { x: o.h - oy, y: ox };
+  return { x: ox, y: oy };
+}
+
+// ---------------------------------------------------------------- herramientas de foto (sin internet)
+function copyCanvas(src) {
+  const c = makeCanvas(src.width, src.height);
+  c.getContext('2d').drawImage(src, 0, 0);
+  return c;
+}
+
+/**
+ * Quita el fondo pintándolo de blanco. Rellena desde los bordes de la imagen
+ * (o desde los puntos `seeds`, en píxeles de la fuente) mientras el color se
+ * parezca al de partida. Trabaja a resolución reducida y aplica la máscara.
+ */
+export function removeBackground(src, { tol = 40, seeds = null } = {}) {
+  const k = Math.min(1, 1400 / Math.max(src.width, src.height));
+  const w = Math.max(1, Math.round(src.width * k)), h = Math.max(1, Math.round(src.height * k));
+  const small = makeCanvas(w, h);
+  const sctx = small.getContext('2d', { willReadFrequently: true });
+  sctx.fillStyle = '#fff'; sctx.fillRect(0, 0, w, h); sctx.drawImage(src, 0, 0, w, h);
+  const px = sctx.getImageData(0, 0, w, h).data;
+  const mask = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  const ref = new Float32Array(3 * w * h); // color de partida de cada relleno
+  let sp = 0;
+  const push = (i, r, g, b) => { if (mask[i]) return; mask[i] = 1; stack[sp++] = i; ref[i * 3] = r; ref[i * 3 + 1] = g; ref[i * 3 + 2] = b; };
+  const col = (i) => [px[i * 4], px[i * 4 + 1], px[i * 4 + 2]];
+  const starts = [];
+  if (seeds && seeds.length) {
+    for (const s0 of seeds) { const x = Math.round(s0.x * k), y = Math.round(s0.y * k); if (x >= 0 && y >= 0 && x < w && y < h) starts.push(y * w + x); }
+  } else {
+    for (let x = 0; x < w; x++) { starts.push(x, (h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { starts.push(y * w, y * w + w - 1); }
+  }
+  const T = tol * 3, Tl = Math.max(18, tol * 0.9);
+  // en modo automático solo arrancan los puntos del borde parecidos al color típico del borde
+  let okStart = () => true;
+  if (!(seeds && seeds.length)) {
+    const med = [0, 1, 2].map((c) => { const v = starts.map((i) => px[i * 4 + c]).sort((a, b) => a - b); return v[v.length >> 1]; });
+    okStart = (i) => Math.abs(px[i * 4] - med[0]) + Math.abs(px[i * 4 + 1] - med[1]) + Math.abs(px[i * 4 + 2] - med[2]) <= T;
+  }
+  for (const i of starts) if (okStart(i)) { const [r, g, b] = col(i); push(i, r, g, b); }
+  while (sp) {
+    const i = stack[--sp];
+    const x = i % w, y = (i - x) / w;
+    const rr = ref[i * 3], rg = ref[i * 3 + 1], rb = ref[i * 3 + 2];
+    const cr = px[i * 4], cg = px[i * 4 + 1], cb = px[i * 4 + 2];
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      const j = yy * w + xx;
+      if (mask[j]) continue;
+      const r = px[j * 4], g = px[j * 4 + 1], b = px[j * 4 + 2];
+      // parecido al color de partida y sin salto brusco respecto al vecino
+      if (Math.abs(r - rr) + Math.abs(g - rg) + Math.abs(b - rb) > T) continue;
+      if (Math.abs(r - cr) + Math.abs(g - cg) + Math.abs(b - cb) > Tl) continue;
+      push(j, rr * 0.9 + r * 0.1, rg * 0.9 + g * 0.1, rb * 0.9 + b * 0.1);
+    }
+  }
+  // aplica la máscara a tamaño completo
+  const out = copyCanvas(src);
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  const img = octx.getImageData(0, 0, out.width, out.height);
+  const d = img.data, OW = out.width, OH = out.height;
+  for (let y = 0; y < OH; y++) {
+    const my = Math.min(h - 1, Math.floor(y * k));
+    for (let x = 0; x < OW; x++) {
+      if (mask[my * w + Math.min(w - 1, Math.floor(x * k))]) { const o = (y * OW + x) * 4; d[o] = d[o + 1] = d[o + 2] = 255; d[o + 3] = 255; }
+    }
+  }
+  octx.putImageData(img, 0, 0);
+  let removed = 0; for (let i = 0; i < mask.length; i++) removed += mask[i];
+  return { canvas: out, share: removed / mask.length };
+}
+
+/**
+ * Mejora una foto de un dibujo en papel: iguala la luz (quita sombras y el
+ * tono del papel), estira el contraste y realza un poco el trazo.
+ */
+export function enhancePhoto(src) {
+  const W = src.width, H = src.height;
+  const out = copyCanvas(src);
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  // fondo estimado: la imagen muy desenfocada (reducir y volver a ampliar)
+  const bw = Math.max(8, Math.round(W / 24)), bh = Math.max(8, Math.round(H / 24));
+  const tiny = makeCanvas(bw, bh);
+  const tctx = tiny.getContext('2d', { willReadFrequently: true });
+  tctx.imageSmoothingEnabled = true; tctx.imageSmoothingQuality = 'high';
+  tctx.drawImage(src, 0, 0, bw, bh);
+  // el trazo oscuro no es fondo: lo sustituimos por el máximo de su vecindad
+  const t = tctx.getImageData(0, 0, bw, bh), td = t.data, tmax = new Uint8ClampedArray(td.length);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    for (let c = 0; c < 3; c++) {
+      let m = 0;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const xx = Math.min(bw - 1, Math.max(0, x + dx)), yy = Math.min(bh - 1, Math.max(0, y + dy));
+        m = Math.max(m, td[(yy * bw + xx) * 4 + c]);
+      }
+      tmax[(y * bw + x) * 4 + c] = m;
+    }
+    tmax[(y * bw + x) * 4 + 3] = 255;
+  }
+  tctx.putImageData(new ImageData(tmax, bw, bh), 0, 0);
+  const bg = makeCanvas(W, H);
+  const bctx = bg.getContext('2d', { willReadFrequently: true });
+  bctx.imageSmoothingEnabled = true; bctx.imageSmoothingQuality = 'high';
+  bctx.drawImage(tiny, 0, 0, W, H);
+  const B = bctx.getImageData(0, 0, W, H).data;
+  const img = octx.getImageData(0, 0, W, H), d = img.data;
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 4) {
+    for (let c = 0; c < 3; c++) d[i + c] = Math.min(255, (d[i + c] / Math.max(1, B[i + c])) * 250);
+    hist[Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2])]++;
+  }
+  // estirar: 0,5 % más oscuro a negro, 95 % más claro a blanco
+  const n = W * H; let acc = 0, lo = 0, hi = 255;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > n * 0.005) { lo = v; break; } }
+  acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > n * 0.05) { hi = v; break; } }
+  if (hi - lo < 20) { lo = 0; hi = 255; }
+  const f = 255 / (hi - lo);
+  for (let i = 0; i < d.length; i += 4) for (let c = 0; c < 3; c++) d[i + c] = (d[i + c] - lo) * f;
+  octx.putImageData(img, 0, 0);
+  return out;
 }

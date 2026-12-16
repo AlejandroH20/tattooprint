@@ -3,11 +3,12 @@ import {
   newDesign, designDots, designAspect, orientedSize, renderRegion, renderPreview, autoTrim,
   computeTiles, composeSheet, packDesigns, composePackedSheet, calibrationSheet, makeCanvas,
   DEFAULT_ADJUST, cryptoId, overlapMarks, clampToBand, tilePairs, processCanvas, wrapWarp,
+  designToSource, removeBackground, enhancePhoto,
 } from './imaging.js';
 import { sheetsToPdf } from './pdfexport.js';
 import { db, exportBackup, importBackup } from './db.js';
 
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -339,11 +340,17 @@ $('#fileNew').addEventListener('change', async (e) => {
 });
 
 // ---------------------------------------------------------------- editor
-const editorViewer = new Viewer($('#editorViewer'));
+let zoneDraft = null;
+const editorViewer = new Viewer($('#editorViewer'), {
+  onTap: (x, y) => editorTap(x, y),
+  onDragStart: (x, y) => { if (state.editMode !== 'drawZone') return false; zoneDraft = { x0: x, y0: y, x1: x, y1: y }; return true; },
+  onDragMove: (x, y) => { if (!zoneDraft) return; zoneDraft.x1 = x; zoneDraft.y1 = y; redrawEditorOverlay(); },
+  onDragEnd: () => finishZone(),
+});
 let previewTimer = null;
 
 function previewKey(d, maxPx) {
-  return JSON.stringify([d.id, d.srcVersion || 0, d.rotation, d.mirrorH, d.mirrorV, d.widthMm, d.heightMm, d.adjust, settings.calib, maxPx]);
+  return JSON.stringify([d.id, d.srcVersion || 0, d.rotation, d.mirrorH, d.mirrorV, d.widthMm, d.heightMm, d.adjust, d.zones || [], settings.calib, maxPx]);
 }
 function getPreview(d, maxPx = 1400) {
   const k = previewKey(d, maxPx);
@@ -389,6 +396,11 @@ function syncEditorControls() {
   updateSizeHint();
   updateTrimButton();
   renderAdjBar();
+  renderZones();
+  const iso = d.adjust.isolate;
+  $('#isoBox').hidden = !iso;
+  if (iso) { setSlider('#isoTol', iso.tol); $('#isoInfo').innerHTML = `Color aislado <span style="display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:-2px;border:1px solid #888;background:rgb(${iso.r},${iso.g},${iso.b})"></span>`; }
+  $('#photoUndo').hidden = !(d._photoUndo && d._photoUndo.length);
 }
 
 function setSlider(sel, v, fmt) {
@@ -427,7 +439,8 @@ function updateEditorPreview(refit = false) {
     } else { const pv = getPreview(d); c = pv.canvas; sc = pv.scale; }
     // píxeles de la vista previa por punto → mm por píxel (con la calibración, 1 punto = 1/8 mm)
     editorViewer.unit = { mmPerPx: 1 / (sc * PRINTER.dotsPerMm * settings.calib.x), x0: 0, y0: 0 };
-    editorViewer.set(c, !refit);
+    state._edBase = c;
+    editorViewer.set(withZones(c, d), !refit);
     $('#editorBadge').textContent = `${cm(d.widthMm)} × ${cm(d.heightMm)} cm`;
   }, refit ? 0 : 120);
 }
@@ -452,12 +465,16 @@ function rotate(delta) {
   const d = editingDesign(); if (!d) return;
   d.rotation = (d.rotation + delta + 360) % 360;
   [d.widthMm, d.heightMm] = [d.heightMm, d.widthMm];
+  for (const z of d.zones || []) {
+    const { u, v, w, h } = z;
+    Object.assign(z, delta > 0 ? { u: 1 - v - h, v: u, w: h, h: w } : { u: v, v: 1 - u - w, w: h, h: w });
+  }
   syncEditorControls(); updateEditorPreview(true);
 }
 $('#rotL').addEventListener('click', () => rotate(-90));
 $('#rotR').addEventListener('click', () => rotate(90));
-$('#mirH').addEventListener('click', () => { const d = editingDesign(); d.mirrorH = !d.mirrorH; syncEditorControls(); updateEditorPreview(); });
-$('#mirV').addEventListener('click', () => { const d = editingDesign(); d.mirrorV = !d.mirrorV; syncEditorControls(); updateEditorPreview(); });
+$('#mirH').addEventListener('click', () => { const d = editingDesign(); d.mirrorH = !d.mirrorH; for (const z of d.zones || []) z.u = 1 - z.u - z.w; syncEditorControls(); updateEditorPreview(); });
+$('#mirV').addEventListener('click', () => { const d = editingDesign(); d.mirrorV = !d.mirrorV; for (const z of d.zones || []) z.v = 1 - z.v - z.h; syncEditorControls(); updateEditorPreview(); });
 $('#showOrig').addEventListener('click', () => { state.showOrig = !state.showOrig; syncEditorControls(); updateEditorPreview(); });
 $$('#modeSeg button').forEach((b) => b.addEventListener('click', () => {
   const d = editingDesign(); d.adjust.mode = b.dataset.v; syncEditorControls(); updateEditorPreview();
@@ -519,6 +536,7 @@ async function trimToInk() {
   d._undoTrim = { source: src, widthMm: d.widthMm, heightMm: d.heightMm, _blob: d._blob, rotation: d.rotation };
   const newW = cw * mmX, newH = ch * mmY;
   d.source = out; d._blob = null; d.srcVersion = (d.srcVersion || 0) + 1;
+  if (d.zones && d.zones.length) { d.zones = []; state.adjZone = null; setTimeout(() => toast('Las zonas se han quitado al recortar.'), 3600); }
   if (rot) { d.widthMm = Math.round(newH * 10) / 10; d.heightMm = Math.round(newW * 10) / 10; }
   else { d.widthMm = Math.round(newW * 10) / 10; d.heightMm = Math.round(newH * 10) / 10; }
   syncEditorControls(); updateEditorPreview(true); updateTrimButton();
@@ -554,8 +572,21 @@ function adjKeys(d) {
   keys.push('brightness', 'contrast', 'despeckle', 'thicken');
   return keys;
 }
+function adjZone(d) { return (d.zones || []).find((z) => z.id === state.adjZone) || null; }
+function adjValue(d, k) { const z = adjZone(d); return z && z.adjust[k] !== undefined ? z.adjust[k] : d.adjust[k]; }
 function renderAdjBar() {
   const d = editingDesign(); if (!d) return;
+  const tgt = $('#adjTarget');
+  const zones = d.zones || [];
+  tgt.hidden = !zones.length;
+  if (!adjZone(d)) state.adjZone = null;
+  tgt.innerHTML = '';
+  [{ id: null, label: 'Toda la imagen' }, ...zones.map((z, i) => ({ id: z.id, label: `Zona ${i + 1}${z.erase ? ' (vacía)' : ''}` }))].forEach((o) => {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = o.label;
+    b.classList.toggle('on', o.id === state.adjZone);
+    b.onclick = () => { state.adjZone = o.id; renderAdjBar(); renderZones(); redrawEditorOverlay(); };
+    tgt.append(b);
+  });
   const keys = adjKeys(d);
   if (!keys.includes(state.adjSel)) state.adjSel = keys[0];
   const chips = $('#adjChips'); chips.innerHTML = '';
@@ -566,19 +597,148 @@ function renderAdjBar() {
     chips.append(b);
   }
   const c = ADJ[state.adjSel], r = $('#adjRange');
-  r.min = c.min; r.max = c.max; r.step = c.step; r.value = d.adjust[state.adjSel];
+  r.min = c.min; r.max = c.max; r.step = c.step; r.value = adjValue(d, state.adjSel);
   $('#adjOut').textContent = (c.fmt || String)(+r.value);
 }
 function setAdj(v) {
   const d = editingDesign(); if (!d) return;
   const c = ADJ[state.adjSel];
   v = Math.max(c.min, Math.min(c.max, v));
-  d.adjust[state.adjSel] = v; $('#adjRange').value = v; $('#adjOut').textContent = (c.fmt || String)(v);
+  const z = adjZone(d);
+  if (z) z.adjust[state.adjSel] = v; else d.adjust[state.adjSel] = v;
+  $('#adjRange').value = v; $('#adjOut').textContent = (c.fmt || String)(v);
   updateEditorPreview();
 }
 $('#adjRange').addEventListener('input', (e) => setAdj(+e.target.value));
 $('#adjMinus').addEventListener('click', () => setAdj(+$('#adjRange').value - ADJ[state.adjSel].step));
 $('#adjPlus').addEventListener('click', () => setAdj(+$('#adjRange').value + ADJ[state.adjSel].step));
+
+
+// ---------------------------------------------------------------- foto, fondo, color aislado y zonas
+function setEditMode(mode, text) {
+  state.editMode = mode;
+  if (mode === 'pickColor' || mode === 'tapBg') { if (state._prevShowOrig === undefined) state._prevShowOrig = state.showOrig; state.showOrig = true; }
+  else if (state._prevShowOrig !== undefined) { state.showOrig = state._prevShowOrig; state._prevShowOrig = undefined; }
+  $('#editorMode').hidden = !mode;
+  $('#editorModeText').textContent = text || '';
+  syncEditorControls(); updateEditorPreview();
+}
+$('#editorModeDone').addEventListener('click', () => { zoneDraft = null; setEditMode(null); });
+
+function bakeSource(d, canvas) {
+  d._photoUndo = d._photoUndo || [];
+  d._photoUndo.push({ source: d.source, _blob: d._blob });
+  if (d._photoUndo.length > 5) d._photoUndo.shift();
+  d.source = canvas; d._blob = null; d.srcVersion = (d.srcVersion || 0) + 1;
+}
+$('#photoUndo').addEventListener('click', () => {
+  const d = editingDesign(); if (!d || !d._photoUndo || !d._photoUndo.length) return;
+  const u = d._photoUndo.pop(); d.source = u.source; d._blob = u._blob; d.srcVersion = (d.srcVersion || 0) + 1;
+  syncEditorControls(); updateEditorPreview(); toast('Deshecho.');
+});
+
+$('#enhanceBtn').addEventListener('click', async () => {
+  const d = editingDesign(); if (!d) return;
+  busy('Mejorando la foto…'); await sleep(30);
+  try { bakeSource(d, enhancePhoto(d.source)); closeModal(); syncEditorControls(); updateEditorPreview(); toast('Luz igualada y contraste mejorado.'); }
+  catch (e) { console.error(e); closeModal(); toast('No se pudo mejorar la foto.'); }
+});
+$('#bgBtn').addEventListener('click', async () => {
+  const d = editingDesign(); if (!d) return;
+  busy('Quitando el fondo…'); await sleep(30);
+  try {
+    const r = removeBackground(d.source, { tol: 40 });
+    closeModal();
+    if (r.share < 0.01) { toast('No he encontrado un fondo claro alrededor. Prueba «Tocar para quitar fondo».', 4000); return; }
+    bakeSource(d, r.canvas); syncEditorControls(); updateEditorPreview();
+    toast(`Fondo quitado (${Math.round(r.share * 100)} % de la imagen). Si queda algo, usa «Tocar para quitar fondo».`, 4000);
+  } catch (e) { console.error(e); closeModal(); toast('No se pudo quitar el fondo.'); }
+});
+$('#bgTapBtn').addEventListener('click', () => setEditMode('tapBg', 'Toca el fondo que quieras quitar. Puedes tocar varias zonas.'));
+$('#isoBtn').addEventListener('click', () => setEditMode('pickColor', 'Toca el color del diseño que quieres sacar como plantilla.'));
+$('#isoTol').addEventListener('input', (e) => {
+  const d = editingDesign(); if (!d || !d.adjust.isolate) return;
+  d.adjust.isolate.tol = +e.target.value; e.target.parentElement.querySelector('output').textContent = e.target.value; updateEditorPreview();
+});
+$('#isoOff').addEventListener('click', () => { const d = editingDesign(); if (!d) return; delete d.adjust.isolate; syncEditorControls(); updateEditorPreview(); });
+
+async function editorTap(x, y) {
+  const d = editingDesign(), base = state._edBase;
+  if (!d || !base || !state.editMode) return;
+  if (x < 0 || y < 0 || x >= base.width || y >= base.height) return;
+  if (state.editMode === 'pickColor') {
+    const px = base.getContext('2d', { willReadFrequently: true }).getImageData(Math.floor(x), Math.floor(y), 1, 1).data;
+    d.adjust.isolate = { r: px[0], g: px[1], b: px[2], tol: d.adjust.isolate ? d.adjust.isolate.tol : 40 };
+    setEditMode(null);
+    toast('Color aislado. Ajusta «Parecido del color» si hace falta.');
+  } else if (state.editMode === 'tapBg') {
+    const p = designToSource(d, x / base.width, y / base.height);
+    busy('Quitando el fondo…'); await sleep(30);
+    const r = removeBackground(d.source, { tol: 40, seeds: [p] });
+    closeModal();
+    if (r.share < 0.0005) { toast('Ahí no hay fondo que quitar.'); return; }
+    bakeSource(d, r.canvas); syncEditorControls(); updateEditorPreview();
+  }
+}
+
+// zonas: rectángulos u óvalos en coordenadas del diseño (0..1)
+function withZones(c, d) {
+  const zones = d.zones || [];
+  if (!zones.length && !zoneDraft) return c;
+  const o = document.createElement('canvas'); o.width = c.width; o.height = c.height;
+  const ctx = o.getContext('2d'); ctx.drawImage(c, 0, 0);
+  const lw = Math.max(2, c.width / 300);
+  zones.forEach((z, i) => {
+    const x = z.u * c.width, y = z.v * c.height, w = z.w * c.width, h = z.h * c.height;
+    ctx.save();
+    ctx.beginPath();
+    if (z.shape === 'oval') ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2); else ctx.rect(x, y, w, h);
+    if (z.erase) { ctx.fillStyle = 'rgba(192,57,43,0.18)'; ctx.fill(); }
+    ctx.lineWidth = z.id === state.adjZone ? lw * 1.6 : lw; ctx.strokeStyle = '#1f6fb2'; ctx.setLineDash(z.id === state.adjZone ? [] : [lw * 4, lw * 3]); ctx.stroke();
+    ctx.setLineDash([]); ctx.fillStyle = '#1f6fb2'; ctx.font = `bold ${lw * 9}px sans-serif`; ctx.fillText(String(i + 1), x + lw * 3, y + lw * 10);
+    ctx.restore();
+  });
+  if (zoneDraft) {
+    ctx.save(); ctx.strokeStyle = '#1f6fb2'; ctx.lineWidth = lw; ctx.setLineDash([lw * 4, lw * 3]);
+    const x = Math.min(zoneDraft.x0, zoneDraft.x1), y = Math.min(zoneDraft.y0, zoneDraft.y1);
+    ctx.beginPath(); ctx.ellipse(x + Math.abs(zoneDraft.x1 - zoneDraft.x0) / 2, y + Math.abs(zoneDraft.y1 - zoneDraft.y0) / 2, Math.abs(zoneDraft.x1 - zoneDraft.x0) / 2, Math.abs(zoneDraft.y1 - zoneDraft.y0) / 2, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+  }
+  return o;
+}
+function redrawEditorOverlay() {
+  const d = editingDesign(); if (!d || !state._edBase) return;
+  editorViewer.set(withZones(state._edBase, d), true);
+}
+function finishZone() {
+  const d = editingDesign(), base = state._edBase, z0 = zoneDraft; zoneDraft = null;
+  if (!d || !base || !z0) return;
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const u0 = clamp01(Math.min(z0.x0, z0.x1) / base.width), v0 = clamp01(Math.min(z0.y0, z0.y1) / base.height);
+  const u1 = clamp01(Math.max(z0.x0, z0.x1) / base.width), v1 = clamp01(Math.max(z0.y0, z0.y1) / base.height);
+  if (u1 - u0 < 0.02 || v1 - v0 < 0.02) { redrawEditorOverlay(); toast('Arrastra un poco más para dibujar la zona.'); return; }
+  d.zones = d.zones || [];
+  const z = { id: cryptoId(), shape: 'oval', u: u0, v: v0, w: u1 - u0, h: v1 - v0, adjust: {}, erase: false };
+  d.zones.push(z);
+  state.adjZone = z.id;
+  setEditMode(null);
+  toast(`Zona ${d.zones.length} creada. Ajústala con la barra de debajo de la imagen.`, 3500);
+}
+$('#zoneAdd').addEventListener('click', () => setEditMode('drawZone', 'Arrastra el dedo sobre la imagen para dibujar la zona.'));
+function renderZones() {
+  const d = editingDesign(); const list = $('#zoneList'); list.innerHTML = '';
+  if (!d) return;
+  (d.zones || []).forEach((z, i) => {
+    const el = document.createElement('div'); el.className = 'zone';
+    el.innerHTML = `<b>Zona ${i + 1}</b><button type="button" data-a="adj">Ajustar</button><button type="button" data-a="shape">${z.shape === 'oval' ? 'Óvalo' : 'Rectángulo'}</button><button type="button" data-a="erase" class="${z.erase ? 'on' : ''}">Vaciar</button><button type="button" data-a="del">✕</button>`;
+    el.querySelector('[data-a=adj]').classList.toggle('on', z.id === state.adjZone);
+    el.querySelector('[data-a=adj]').onclick = () => { state.adjZone = z.id; renderAdjBar(); renderZones(); redrawEditorOverlay(); window.scrollTo({ top: 0, behavior: 'smooth' }); };
+    el.querySelector('[data-a=shape]').onclick = () => { z.shape = z.shape === 'oval' ? 'rect' : 'oval'; renderZones(); updateEditorPreview(); };
+    el.querySelector('[data-a=erase]').onclick = () => { z.erase = !z.erase; renderZones(); renderAdjBar(); updateEditorPreview(); };
+    el.querySelector('[data-a=del]').onclick = () => { d.zones.splice(i, 1); if (state.adjZone === z.id) state.adjZone = null; renderZones(); renderAdjBar(); updateEditorPreview(); };
+    list.append(el);
+  });
+}
 
 // ---------------------------------------------------------------- hojas
 let dragMark = null, dragRaf = 0;
@@ -895,7 +1055,7 @@ async function askSave() {
 }
 
 function designSettings(d) {
-  return { rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, adjust: { ...d.adjust }, tiling: { ...d.tiling }, name: d.name, caption: d.caption || '', captionAuto: !!d.captionAuto };
+  return { rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, adjust: { ...d.adjust }, tiling: { ...d.tiling }, name: d.name, caption: d.caption || '', captionAuto: !!d.captionAuto, zones: structuredClone(d.zones || []) };
 }
 async function sourceBlobOf(d) {
   if (!d._blob) d._blob = await canvasToBlob(d.source, 'image/png');
@@ -1191,7 +1351,7 @@ $('#wrapBtn').addEventListener('click', async () => {
   try {
     const r = wrapWarp(d, settings.calib, wrap._v);
     d._undoWrap = { source: d.source, rotation: d.rotation, mirrorH: d.mirrorH, mirrorV: d.mirrorV, widthMm: d.widthMm, heightMm: d.heightMm, lockRatio: d.lockRatio, _blob: d._blob, _undoTrim: d._undoTrim };
-    d.source = r.canvas; d.rotation = 0; d.mirrorH = false; d.mirrorV = false;
+    d.source = r.canvas; d.rotation = 0; d.mirrorH = false; d.mirrorV = false; d.zones = []; state.adjZone = null;
     d.widthMm = r.widthMm; d.heightMm = r.heightMm; d.lockRatio = true;
     d._blob = null; d._undoTrim = null; d.srcVersion = (d.srcVersion || 0) + 1;
     closeModal(); syncEditorControls(); updateEditorPreview(true);
@@ -1468,4 +1628,4 @@ show('home');
 setChip();
 
 // para pruebas
-window.__tp = { state, settings, printer, computeTiles, designDots, orientedSize, get sheetLayout() { return sheetLayout; }, sheetsViewer };
+window.__tp = { state, settings, printer, computeTiles, designDots, orientedSize, get sheetLayout() { return sheetLayout; }, sheetsViewer, editorViewer };

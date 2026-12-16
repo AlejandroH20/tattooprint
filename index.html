@@ -47,8 +47,10 @@
         <button type="button" data-zoom="fit" aria-label="Ajustar a pantalla">⤢</button>
       </div>
       <div class="viewer-badge" id="editorBadge"></div>
+      <div class="viewer-mode" id="editorMode" hidden><span id="editorModeText"></span><button type="button" id="editorModeDone">Listo</button></div>
     </div>
     <div class="adjbar">
+      <div class="adj-target" id="adjTarget" hidden></div>
       <div class="adj-chips" id="adjChips"></div>
       <div class="adj-row">
         <button type="button" class="adj-step" id="adjMinus" aria-label="Menos">−</button>
@@ -78,6 +80,31 @@
         <button type="button" id="wrapBtn" class="secondary">Envolvente</button>
       </div>
       <p class="hint">«Recortar al dibujo» quita el borde de papel, sombras o manchas de alrededor y mantiene la escala. «Envolvente» ajusta brazaletes y bandas a la vuelta del brazo o la pierna.</p>
+    </div>
+    <div class="card">
+      <h3>Foto y fondo</h3>
+      <div class="btn-row">
+        <button type="button" id="enhanceBtn" class="secondary">Mejorar foto</button>
+        <button type="button" id="bgBtn" class="secondary">Quitar fondo</button>
+      </div>
+      <div class="btn-row" style="margin-top:10px">
+        <button type="button" id="bgTapBtn" class="secondary">Tocar para quitar fondo</button>
+        <button type="button" id="isoBtn" class="secondary">Aislar un color</button>
+      </div>
+      <div id="isoBox" hidden>
+        <label class="sl">Parecido del color <input id="isoTol" type="range" min="5" max="120" step="1"><output></output></label>
+        <div class="row-between"><span class="hint" id="isoInfo"></span><button type="button" id="isoOff" class="link">Quitar aislado</button></div>
+      </div>
+      <div class="row-between" style="margin-top:4px">
+        <span class="hint" id="photoHint">Para fotos de dibujos en papel: sin internet.</span>
+        <button type="button" id="photoUndo" class="link" hidden>Deshacer</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Zonas con ajustes propios</h3>
+      <p class="hint">Dibuja una zona (ojos, labios, una firma…) y ajústala por separado con la barra de debajo de la imagen. También puedes vaciarla para que no se imprima.</p>
+      <div id="zoneList" class="zone-list"></div>
+      <button type="button" id="zoneAdd" class="secondary" style="width:100%;margin-top:10px">＋ Añadir zona</button>
     </div>
     <div class="card">
       <h3>Antes de imprimir</h3>
